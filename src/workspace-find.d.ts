@@ -1,0 +1,1 @@
+export function findWorkspace(env: unknown, args: unknown, ops: { live(): readonly unknown[]; title(events: any): string | undefined; events(session: any): unknown }, limit: number, signal?: AbortSignal): Promise<{items: Record<string,unknown>[];total:number;truncated:boolean}>;

@@ -1,3 +1,4 @@
+import { findWorkspace } from './workspace-find.js';
 import { planBridgeTarget, enterBridgeWorkingDirectory, installBridgeWorkspaceGrants, bridgeTargetFields, bridgeTargetLines } from './workspace-target.js';
 import { registerCoordinationTool } from './coordination-tool.js';
 import { renameBridgeSessionTitle } from './session-rename.js';
@@ -587,8 +588,9 @@ function registerFind(env: BridgeEnv): void {
         return [{ type: 'text' as const, text: lines.join('\n') }]
       },
     },
-    async execute(args: FindArgs) {
+    async execute(args: FindArgs, exec) {
       const limit = clampLimit(args.limit, 10, 50)
+      if (typeof args.workspaceId === 'string' && args.workspaceId.trim() && args.includeArchived !== true) return asJson(await findWorkspace(env,args,{live:()=>liveAgents(env),events:sessionEvents,title:titleOf},limit,exec.signal));
       const wsById = workspaceBySession(env.ctx)
       const items: BridgeFindItem[] = []
       for (const agent of liveAgents(env)) {
