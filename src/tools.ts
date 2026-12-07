@@ -522,10 +522,7 @@ function registerRead(env: BridgeEnv): void {
       const limit = clampLimit(args.limit, 20, 100)
       rows = rows.slice(-limit)
       const workspaceId = workspaceByPath(env.ctx, cwd)
-      env.registry.touch(args.sessionId, {
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(workspaceId === undefined ? {} : { workspaceId }),
-      })
+      // [session-bridge-sender-patch 2026-12-03 -06:00] A cold read of a bridge-created archive advanced lastActivityAt on disk. Keep history observation read-only; real work retains its own activity updates. Verified with isolated cross-process read and handoff.
       return asJson({
         sessionId: args.sessionId,
         live,
