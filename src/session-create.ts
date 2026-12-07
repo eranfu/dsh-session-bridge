@@ -112,8 +112,23 @@ export async function createBridgeSession(
   // 新建会话的 maxSeq 为 -1（尚无事件），所以"未发送"用 undefined 哨兵而不是数值比较。
   let baselineSeq: number | undefined
   const connectors = handle.checkConnectors();
-const firstPrompt = !firstInput ? "not-requested" : entered.workingDirectoryError ? "withheld-directory" : connectors.some(row => row.state !== "configured") ? "withheld-connectors" : "submitted";
-if (firstInput !== undefined && firstPrompt === "submitted") {
+let firstPrompt = !firstInput ? "not-requested" : entered.workingDirectoryError ? "withheld-directory" : "submitted";
+if (firstInput && !entered.workingDirectoryError && connectors.length) {
+  firstPrompt = "connector-owner-unavailable";
+  try {
+    const owner = ctx.get("teamConnectorReadback");
+    if (typeof owner?.beginFirstTask === "function") {
+      const before = maxSeq(sessionEvents(agent.session));
+      const receipt = await owner.beginFirstTask(agent, { required: connectors.map(row => row.id), input: firstInput, selection: handle.selection, agentPreset: handle.agentPreset, teamwork: handle.teamwork, cwd: entered.workingDirectory ?? targetCwd });
+      if (receipt?.sessionId !== sessionId || receipt?.messageId !== firstInput.id) throw Error("receipt identity mismatch");
+      if (receipt.phase === "submitted") { firstPrompt = "submitted"; baselineSeq = before; registry.touch(sessionId); }
+      else if (receipt.phase === "waiting") firstPrompt = "pending-connectors";
+      else if (receipt.phase === "stopped") firstPrompt = "stopped-connectors";
+      else firstPrompt = "connector-delivery-unknown";
+    }
+  } catch { firstPrompt = "connector-delivery-unknown"; }
+}
+if (firstInput !== undefined && firstPrompt === "submitted" && !connectors.length) {
     baselineSeq = maxSeq(sessionEvents(agent.session))
     agent.followup(firstInput as unknown as Parameters<LiveAgentLike['followup']>[0])
     registry.touch(sessionId)

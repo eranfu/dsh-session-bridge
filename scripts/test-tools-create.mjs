@@ -82,7 +82,11 @@ function harness(options = {}) {
         status: 'idle',
         ctx: tolerantCtx(),
         session: {
+          id: sessionId,
           header: { cwd },
+          // A freshly created session reports its last event position; maxSeq reads
+          // the snapshot, so an empty log yields -1 and the anchor is reported.
+          get seq() { return events.length === 0 ? 0 : events[events.length - 1].seq + 1 },
           snapshotEvents: () => events,
         },
         followup(message) {
@@ -131,7 +135,14 @@ function harness(options = {}) {
       if (name === 'teamConnectorReadback') {
         // Absent unless a test supplies it: absence must read as unobserved.
         if (options.connectors === undefined) return undefined;
-        return { inspectRequired: () => options.connectors };
+        return {
+          inspectRequired: () => options.connectors,
+          // The owner owns the first task when a connector is required; it is the
+          // only thing that can request the missing authorization.
+          ...(options.firstTask === undefined ? {} : {
+            beginFirstTask: async (agent, request) => options.firstTask({ ...request, sessionId: agent.id }),
+          }),
+        };
       }
       if (name === 'workingDirectory' && options.directoryFails === true) {
         // Present only for the failure case: entering the directory throws, which
@@ -321,19 +332,90 @@ await test('create: the settings readback names every field the caller needs', a
   assert.equal(created.settings.teamwork, undefined, 'unrequested Team mode is absent, not false')
 })
 
-await test('create: a missing connector withholds the first prompt instead of sending it', async () => {
-  const h = harness({ connectors: [{ id: 'github', state: 'not-enabled' }] })
+await test('create: a missing connector is never dispatched by the bridge itself', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'not-enabled' }],
+    firstTask: (request) => ({ sessionId: request.sessionId, messageId: request.input.id, phase: 'waiting' }),
+  })
   const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
-  assert.equal(created.settings.firstPrompt, 'withheld-connectors')
+  assert.equal(created.settings.firstPrompt, 'pending-connectors')
   assert.deepEqual(created.settings.connectors, [{ id: 'github', state: 'not-enabled' }])
   assert.equal(h.followups.length, 0, 'the assignment was not dispatched into a session that cannot do it')
 })
 
-await test('create: a configured connector lets the first prompt through', async () => {
-  const h = harness({ connectors: [{ id: 'github', state: 'configured' }] })
+await test('create: a configured connector is submitted through the owner', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'configured' }],
+    firstTask: (request) => ({ sessionId: request.sessionId, messageId: request.input.id, phase: 'submitted' }),
+  })
   const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
   assert.equal(created.settings.firstPrompt, 'submitted')
-  assert.equal(h.followups.length, 1, 'the assignment was dispatched')
+  assert.equal(h.followups.length, 0, 'the owner dispatched it')
+})
+
+// --- the connector owner owns the first task when a connector is required ------
+// With requiredConnectors the bridge does not dispatch the first task itself: the
+// connector owner does, because it is the only thing that can request the missing
+// authorization and knows when admission actually happened.
+await test('create: pending connectors keep the task for a later continuation', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'not-enabled' }],
+    firstTask: (request) => ({ sessionId: request.sessionId, messageId: request.input.id, phase: 'waiting' }),
+  })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'pending-connectors')
+  assert.equal(h.followups.length, 0, 'the bridge did not dispatch the task itself')
+  assert.equal(created.baselineSeq, undefined, 'no baseline for a task that was not submitted')
+})
+
+await test('create: the owner reports admission and then the task is submitted', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'configured' }],
+    firstTask: (request) => ({ sessionId: request.sessionId, messageId: request.input.id, phase: 'submitted' }),
+  })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'submitted')
+  assert.equal(h.followups.length, 0, 'the owner dispatched it, not the bridge')
+  assert.equal(created.sinceSeq, -1, 'the anchor is the pre-prompt position of a session with no events yet')
+  assert.deepEqual(h.touches, [created.sessionId])
+})
+
+await test('create: a stopped decision is reported as stopped, not as delivered', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'not-enabled' }],
+    firstTask: (request) => ({ sessionId: request.sessionId, messageId: request.input.id, phase: 'stopped' }),
+  })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'stopped-connectors')
+  assert.equal(created.baselineSeq, undefined)
+})
+
+await test('create: a receipt for another session or message is not trusted', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'configured' }],
+    firstTask: () => ({ sessionId: 'someone-else', messageId: 'other', phase: 'submitted' }),
+  })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'connector-delivery-unknown',
+    'a mismatched receipt is unknown, never submitted')
+  assert.equal(created.baselineSeq, undefined, 'no anchor is claimed for an unconfirmed send')
+})
+
+await test('create: an owner that throws leaves the delivery unknown and does not retry', async () => {
+  const h = harness({
+    connectors: [{ id: 'github', state: 'configured' }],
+    firstTask: () => { throw new Error('owner unavailable') },
+  })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'connector-delivery-unknown')
+  assert.equal(h.followups.length, 0, 'nothing was retried through the bridge path')
+})
+
+await test('create: a connector request without a first-task owner cannot confirm delivery', async () => {
+  const h = harness({ connectors: [{ id: 'github', state: 'configured' }] })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'connector-owner-unavailable')
+  assert.equal(h.followups.length, 0)
 })
 
 await test('create: a working-directory failure withholds the first prompt', async () => {
