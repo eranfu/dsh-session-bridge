@@ -1,3 +1,4 @@
+import { agentMessageWithSender } from './sender-attribution.js';
 import { createNativeBridgeAgent } from './session-lifecycle.js';
 /**
  * 会话创建：`session_bridge_create` 工具与守护循环的「循环转移」共用同一条路径。
@@ -19,7 +20,6 @@ import {
   maxSeq,
   resolveTargetCwd,
   sessionEvents,
-  userMessage,
   workspaceByPath,
   type LiveAgentLike,
   type TargetCwdArgs,
@@ -72,6 +72,9 @@ export async function createBridgeSession(
 ): Promise<CreatedBridgeSession> {
   // [session-bridge-sender-patch 2026-11-03 -08:00] Fixed model closure masked later UI choices; native ownership also preserves the inherited preset.
   const caller = options.caller
+  const firstInput = options.prompt?.trim()
+    ? agentMessageWithSender(ctx, { id: caller?.session.id, session: caller?.session }, options.prompt.trim())
+    : undefined
   const targetCwd = await resolveTargetCwd(ctx, options.callerCwd ?? caller?.session.header.cwd, options)
   const sessionId = `${options.idPrefix ?? 'sb-'}${randomUUID()}`
   const handle = await createNativeBridgeAgent(ctx, { ...options, sessionId, cwd: targetCwd })
@@ -95,9 +98,9 @@ export async function createBridgeSession(
   // 发送 prompt 之前的日志锚点：交还调用方，供之后精确 wait 取回首条回复。
   // 新建会话的 maxSeq 为 -1（尚无事件），所以"未发送"用 undefined 哨兵而不是数值比较。
   let baselineSeq: number | undefined
-  if (typeof options.prompt === 'string' && options.prompt.trim() !== '') {
+  if (firstInput !== undefined) {
     baselineSeq = maxSeq(sessionEvents(agent.session))
-    agent.followup(userMessage(options.prompt.trim()))
+    agent.followup(firstInput as unknown as Parameters<LiveAgentLike['followup']>[0])
     registry.touch(sessionId)
   }
 

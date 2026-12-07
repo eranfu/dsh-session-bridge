@@ -1,9 +1,7 @@
+import { registerCoordinationTool } from './coordination-tool.js';
 import { renameBridgeSessionTitle } from './session-rename.js';
-import { strictSendRequested, strictSend, strictSendFeedback } from './strict-send.js';
 import { focusedDescription } from './focused-policy.js';
 import { resumeNativeBridgeAgent, resumeLiveBridgeSession, selectionChangeText } from './session-lifecycle.js';
-import { agentMessageWithSender } from './sender-attribution.js';
-import { requestedModeOf, deliveryTargetOf, deliveryFeedbackLines } from './send-delivery.js';
 /**
  * dsh-session-bridge 模型面向工具：create / send / resume / wait / read / find。
  * 全部经插件宿主 ctx 操作真实 DSH 会话（顶层主会话与任意其它会话）。
@@ -158,7 +156,7 @@ function registerCreate(env: BridgeEnv): void {
       workspaceId: { type: 'string', description: 'Target workspace id (from session_bridge_find). Takes precedence over cwd.' },
       cwd: { type: 'string', description: 'Target working directory for the new session (absolute path or any spelling).' },
       title: { type: 'string', description: 'When non-empty, the new session REAL title is set to this value via the official session/rename service (also kept as the bridge-side find-by-name label). Empty or omitted title leaves the Host-generated title.' },
-      prompt: { type: 'string', description: 'Optional first prompt sent right after creation.' },
+      prompt: { type: 'string', description: 'Optional first AI handoff for a concrete authorized assignment. Keep the original source and scope. Omit for a blank session.' },
       agentPreset: { type: 'string', description: 'Optional agent preset id for composition.' },
       provider: { type: 'string', description: 'LLM provider override (default: inherit from the current conversation).' },
       model: { type: 'string', description: 'LLM model override (default: inherit from the current conversation).' },
@@ -223,89 +221,8 @@ function registerCreate(env: BridgeEnv): void {
   }))
 }
 
-interface SendArgs {
-  expectedSeq?: number
-  messageId?: string
-  sessionId: string
-  message: string
-  mode?: 'queue' | 'steer'
-  waitForReply?: boolean
-  timeoutMs?: number
-}
-
-async function unarchiveBeforeSend(env: BridgeEnv, sessionId: string): Promise<boolean> {
-  /**
-   * [session-bridge-sender-patch 2026-11-04 -06:00] The rc.5 archived-session
-   * gate rejects a model step after send has already inserted its message.
-   * The workspace archive set is the authoritative evidence, so unarchive first
-   * and only then dispatch; offline targets still require explicit resume.
-   */
-  const registry = env.ctx.workspaceRegistry as unknown as { archivedSessionIds?: readonly unknown[]; unarchiveSession?: (id: SessionId) => Promise<void> } | undefined
-  if (registry === undefined || !Array.isArray(registry.archivedSessionIds) || !registry.archivedSessionIds.some(id => String(id) === sessionId)) return false
-  if (typeof registry.unarchiveSession !== 'function') throw new Error('cannot send to archived session ' + JSON.stringify(sessionId) + ': host unarchive capability is unavailable')
-  await registry.unarchiveSession(sessionId as SessionId)
-  return true
-}
-
 function registerSend(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
-    name: 'session_bridge_send',
-    description: focusedDescription('Send a message to any session (by id) and let it start working. Optional strict mode requires expectedSeq plus messageId; it never resumes/unarchives, refuses stale/busy/cancelled targets before dispatch, and reports native flush durability independently of admission. Strict mode accepts steer only and no reply wait. Unknown dispatched outcomes must be reconciled by exact messageId, never resent or sent through the default branch. The automatic-unarchive behavior below applies only when BOTH strict fields are absent. Prefer steer for cross-session communication; queue is only for deliberately scheduling a separate later turn. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the live target is archived, it is automatically unarchived before delivery; offline or persisted targets still require explicit session_bridge_resume. If the session is not currently live (offline/persisted), call session_bridge_resume first. Omitting mode defaults to steer: it schedules input at the next step boundary, without aborting the current model request or tool. Explicit mode=queue appends a later turn. The Host may downgrade steer to next-turn during cancellation convergence; deliveryTarget reports actual initial inbox placement, not recipient consumption. Do not resend automatically when waiting or placement is unknown. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.'),
-    parameters: {
-      expectedSeq: { type: 'integer', description: 'Strict opt-in: exact last committed event seq (session.seq - 1; -1 for empty). Requires messageId. Only an unchanged live idle unarchived target with no pending input/open turn is admitted; never resumes or unarchives.' },
-      messageId: { type: 'string', description: 'Strict opt-in: caller-persisted unique message id, paired with expectedSeq. No whitespace/control characters. Only steer; waitForReply must be absent or false. A stable id is for exact reconciliation, never permission to resend with a new cursor.' },
-      sessionId: { type: 'string', required: true, description: 'Target session id (from session_bridge_find / session_bridge_create).' },
-      message: { type: 'string', required: true, description: 'Message text to send as a user turn.' },
-      mode: { type: 'string', enum: ['steer', 'queue'], description: 'steer (default) schedules the next step boundary without aborting active work; queue explicitly schedules a later turn. Prefer steer for cross-session messages.' },
-      waitForReply: { type: 'boolean', description: 'When true, wait for the next assistant reply after sending (default false).' },
-      timeoutMs: { type: 'number', description: 'Wait timeout in milliseconds (default 180000, max 3600000).' },
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => {
-        const v = value as Record<string, unknown>
-        if (v.strict === true) return [{ type: 'text' as const, text: strictSendFeedback(v).join('\n') }]
-        const reply = v.reply as Record<string, unknown> | null | undefined
-        const lines = ['sent to ' + String(v.sessionId), ...deliveryFeedbackLines(v)]
-        if (v.unarchived === true) lines.push('target was archived; automatically unarchived')
-        if (typeof v.sinceSeq === 'number') lines.push('sinceSeq: ' + String(v.sinceSeq) + ' (pass to session_bridge_wait)')
-        if (reply !== null && reply !== undefined) {
-          lines.push('reply: ' + String((reply.message as Record<string, unknown> | null)?.text ?? '(no text)'))
-          lines.push(...waitNotes(reply))
-        }
-        return [{ type: 'text' as const, text: lines.join('\n') }]
-      },
-    },
-    async execute(args: SendArgs, exec) {
-      if (typeof args.sessionId !== 'string' || args.sessionId.trim() === '') throw new Error('invalid sessionId: expected a non-empty string')
-      if (typeof args.message !== 'string' || args.message.trim() === '') throw new Error('invalid message: expected a non-empty string')
-      if (strictSendRequested(args)) return asJson(await strictSend(env.ctx, exec.agent, args, exec.signal))
-      const agent = liveAgent(env, args.sessionId)
-      if (agent === undefined) {
-        throw new Error('session ' + JSON.stringify(args.sessionId) + ' is not live — call session_bridge_resume first to bring it online (or session_bridge_find to locate it)')
-      }
-
-      const requestedMode = requestedModeOf(args.mode)
-      const message = agentMessageWithSender(env.ctx, exec.agent, args.message.trim())
-      const unarchived = await unarchiveBeforeSend(env, args.sessionId)
-      const baseline = maxSeq(sessionEvents(agent.session))
-      if (requestedMode === 'steer') agent.steer(message)
-      else agent.followup(message)
-      const deliveryTarget = deliveryTargetOf(() => sessionEvents(agent.session), message.id, baseline)
-      const headerCwd = agent.session.header.cwd
-      // 幂等补齐记账：bridge 早期直接 agents.create 未 attach，这里兜底
-      // 让存量会话也能归位到其 cwd 所属的 workspace（而非 UI "未分组"）。
-      const sendWorkspaceId = await attachSessionToWorkspace(env.ctx, args.sessionId as SessionId, headerCwd) ?? workspaceByPath(env.ctx, headerCwd)
-      env.registry.touch(args.sessionId, {
-        ...(headerCwd === undefined ? {} : { cwd: headerCwd }),
-        ...(sendWorkspaceId === undefined ? {} : { workspaceId: sendWorkspaceId }),
-      })
-      const reply = await maybeWait(env, agent.session, baseline, args, exec.signal)
-      // 未同步等待时把发送前的锚点交还给调用方：之后无论隔多久，用该 sinceSeq 调
-      // session_bridge_wait 都能稳定取回"本次发送之后的回复"（不受调用方延迟影响）。
-      return asJson({ accepted: true, sessionId: args.sessionId, messageId: message.id, requestedMode, deliveryTarget, ...(unarchived ? { unarchived: true } : {}), ...(reply === undefined ? { sinceSeq: baseline } : { reply }) })
-    },
-  }))
+  registerCoordinationTool(env.ctx, defineTool, focusedDescription)
 }
 
 interface ResumeArgs {

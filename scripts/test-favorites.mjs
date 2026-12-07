@@ -279,7 +279,52 @@ await test('without a connection service only loopback peers are admitted', asyn
 function toolHarness(store, archiveOn) {
   const registered = new Map()
   const ctx = {
+    // The coordination registrar injects storageDomain; the tool set cannot be
+    // registered without a scope that provides it.
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     workspaceRegistry: { archivedSessionIds: [], list: () => [], get: () => undefined, resolveByPath: async () => undefined },
     sessionPersistence: { open: async () => ({ header: {}, read: async () => ({ events: [] }), close: async () => {} }) },
     agents: { get: () => undefined, list: () => [] },

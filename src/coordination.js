@@ -1,0 +1,300 @@
+/**
+ * [session-bridge-sender-patch 2026-11-23 +08:00]
+ * In sender.19 the Focused policy reached the model, but both send branches
+ * still inserted any non-empty body into the target's waking inbox. On rc.5
+ * even a turn with no reply can end and reach notification consumers. The
+ * producer now admits a coordination operation, never an untyped broadcast.
+ * Requests and guarded sends carry an actual local input boundary; replies
+ * and release notifications spend an exact participant-owned outstanding need.
+ * State-only changes use the Cordis storage domain, not an inbox or a turn.
+ * Test with neutral callers, the prepared bridge and the real Host driver;
+ * this does not validate external leases or classify prose as authorization.
+ */
+import { createHash } from 'node:crypto';
+import { agentMessageWithSender } from './sender-attribution.js';
+import { deliveryTargetOf, requestedModeOf } from './send-delivery.js';
+import { strictSend, strictSendRequested } from './strict-send.js';
+
+const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+const idFor = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const noSend = reason => ({ accepted: false, dispatched: false, reason });
+const visible = (record, id) => record && (record.from === id || record.to === id);
+export const actions = ['request', 'handoff', 'answer', 'wait_release', 'unwait_release', 'release', 'record', 'read', 'continuation'];
+
+// With no cursor, a handoff message ID correlates readback; it is not a fence.
+function strictCoordination(args) {
+  if (args.action === 'handoff' && !Object.hasOwn(args, 'expectedSeq')) {
+    if (Object.hasOwn(args, 'messageId') && (!text(args.messageId, 256) || /[\s\p{Cc}\p{Cf}]/u.test(args.messageId))) throw new Error('invalid handoff messageId');
+    return false;
+  }
+  return strictSendRequested(args);
+}
+
+export function workInput(session, seq) {
+  if (!Number.isSafeInteger(seq) || seq < 0 || session?.isOwnSeq?.(seq) !== true) return null;
+  const event = session.eventAt?.(seq), message = event?.data, source = message?.source;
+  if (event?.type !== 'user/message' || event.surfaceOp !== 'append' || message.role !== 'user' || !text(message.id, 256)) return null;
+  if (source?.kind === 'user') return { sessionId: session.id, seq, messageId: message.id, kind: 'user' };
+  if (source?.kind === 'agent-message' && source.form === 'relay' && text(source.senderSessionId, 256)) {
+    return { sessionId: session.id, seq, messageId: message.id, kind: 'relay', senderSessionId: source.senderSessionId };
+  }
+  return null;
+}
+
+function lastBoundary(session) {
+  const events = session.snapshotEvents();
+  const i = events.findLastIndex(e => e.type === 'turn/end' || e.type === 'turn/start');
+  return events[i]?.type === 'turn/end' && events[i].data?.reason?.kind === 'aborted';
+}
+
+function targetIdentity(ctx, targetId) {
+  const agent = ctx.agents.get(targetId);
+  if (!agent) return { reason: 'not_live' };
+  if (ctx.sessions?.get?.(targetId) !== agent.session || agent.id !== targetId
+    || agent.session?.id !== targetId || typeof agent.session.snapshotEvents !== 'function'
+    || agent.lifetimeSignal?.aborted !== false) return { reason: 'unsupported_native_contract' };
+  return { agent };
+}
+
+function canTakeTurn(agent) {
+  const phase = agent.phase;
+  return phase?.kind === 'idle' || phase?.kind === 'running';
+}
+
+// Requests, replies, release notifications and strict sends do not restore anything.
+export function liveTarget(ctx, targetId) {
+  const found = targetIdentity(ctx, targetId);
+  if (!found.agent) return found;
+  const { agent } = found;
+  const archived = ctx.workspaceRegistry?.archivedSessionIds;
+  if (!Array.isArray(archived)) return { reason: 'unsupported_native_contract' };
+  if (archived.includes(targetId)) return { reason: 'archived' };
+  if (!canTakeTurn(agent)) return { reason: 'target_not_available' };
+  const phase = agent.phase;
+  if (phase.kind === 'running' ? phase.abort?.signal.aborted !== false : lastBoundary(agent.session)) return { reason: 'target_cancelled' };
+  const goal = ctx.get?.('goals')?.get(agent);
+  if (goal?.phase === 'paused' || (goal?.phase === 'active' && goal.activation !== 'armed')) return { reason: 'target_paused' };
+  return { agent };
+}
+
+function observedWait(session, wait) {
+  if (!wait || !session || session.seq < wait.cursor) return false;
+  return !session.snapshotEvents(wait.cursor).some(e =>
+    (e.type === 'user/message' && e.data?.source?.kind === 'user')
+    || (e.type === 'agent/inbox/spliced' && e.data?.inserted?.some(m => m.source?.kind === 'user'))
+    || (e.type === 'turn/end' && e.data?.reason?.kind === 'aborted')
+    || (e.type === 'goal/change' && e.data?.goal?.phase === 'paused'));
+}
+
+// [session-bridge-sender-patch 2026-11-26 -06:00]
+// The coordination regression reproduces native_work_input_required when an
+// ordinary handoff cites an event from another session. Sequence numbers are
+// session-relative; do not look up the sender's same number or treat a
+// citation as authority. The handoff regression covers foreign and absent
+// citations; requests and guarded sends keep the native proof.
+function handoffCitation(args) {
+  if (!Number.isSafeInteger(args.sourceSeq) || args.sourceSeq < 0) return null;
+  const id = args.sourceSessionId;
+  const sessionId = text(id, 256) && !/[\s\p{Cc}\p{Cf}]/u.test(id) ? id : null;
+  return { kind: 'citation', seq: args.sourceSeq, ...(sessionId ? { sessionId } : {}) };
+}
+
+function openingText(row) {
+  const source = row.source;
+  const reference = source?.sessionId ? `${source.sessionId} #${source.seq}` : source ? `#${source.seq} (source session not supplied)` : null;
+  return `${row.kind === 'request' ? 'Coordination request' : 'Work handoff'} ${row.id}\nWork: ${row.workKey}\nAction for this recipient: ${row.nextAction}`
+    + (reference ? `\nExisting work reference (not new authorization): ${reference}` : '')
+    + (row.kind === 'request' ? '\nUse session_bridge_send action=answer once with this coordinationId when there is a decision; do not acknowledge receipt.'
+      : row.kind === 'handoff' ? '\nDo not acknowledge receipt. Use action=release only when there is a resource state to record; it is quiet unless the other participant is actually waiting.'
+        : '\nContinue the existing assignment; no receipt reply.')
+    + '\nDo the needed work without repeating this coordination to the user.';
+}
+
+function priorResult(row, entry) {
+  return { ...(entry.receipt ?? { accepted: 'unknown', dispatched: 'unknown', messageId: entry.messageId }),
+    coordinationId: row.id, duplicate: true, reason: 'already_recorded_do_not_send_again' };
+}
+
+export function createCoordination(ctx, table) {
+  let tail = Promise.resolve(), closing = false;
+  const serial = fn => {
+    const running = tail.then(fn);
+    tail = running.then(() => {}, () => {});
+    return running;
+  };
+
+  const callerStopped = (caller, signal) => signal?.aborted || closing || ctx.agents.get(caller.id) !== caller;
+
+  async function transport(caller, to, body, messageId, args, signal, need) {
+    if (callerStopped(caller, signal)) return noSend('caller_stopped');
+    const strict = strictCoordination(args);
+    const ordinaryHandoff = args.action === 'handoff' && !strict;
+    const requestedMode = requestedModeOf(args.mode);
+    let found = ordinaryHandoff ? targetIdentity(ctx, to) : liveTarget(ctx, to);
+    let unarchived = false;
+    if (ordinaryHandoff) {
+      // [session-bridge-sender-patch 2026-11-26 -06:00] The shared continuation
+      // fence rejected new handoffs for paused Goals, cancelled turns and archives.
+      // Installed AgentLoop.send already places waking input after an aborted
+      // turn and the workspace gate requires unarchive before model execution.
+      // Use those native owners, not Goal resume or a retry. Tests cover ordering,
+      // native insertion, Goal isolation and strict refusals; not live adoption.
+      // [session-bridge-sender-patch 2026-11-27 -06:00] sender.24 refused
+      // live, unarchived targets with archive_registry_changed even without an
+      // await: Cordis service lookups can return distinct facades. The rc.5
+      // WorkspaceRegistry contract exposes native archive membership and durable
+      // unarchive, not a stable facade identity. Sample only this recipient's
+      // membership at each boundary. The dynamic-facade regression fails on
+      // sender.24 and covers cold restore, re-archive, cancellation and unknown.
+      let registry = ctx.workspaceRegistry;
+      let archived = registry?.archivedSessionIds;
+      if (!Array.isArray(archived)) return noSend('unsupported_native_contract');
+      if (archived.includes(to)) {
+        if (typeof registry.unarchiveSession !== 'function') return noSend('unarchive_unavailable');
+        if (found.reason === 'not_live') {
+          const controller = ctx.get?.('sessionController');
+          if (typeof controller?.resolveAgent !== 'function') return noSend('session_resolution_unavailable');
+          // Resolve ONLY an existing archived identity; no creation, override,
+          // or fallback if the native owner rejects it.
+          let resolved;
+          try { resolved = await controller.resolveAgent(to); }
+          catch { return { ...noSend('session_resolution_outcome_unknown'), targetPreparation: 'unknown_do_not_resend' }; }
+          if (!resolved?.agent) return noSend('archived_session_not_resolved');
+          found = targetIdentity(ctx, to);
+          if (found.agent !== resolved.agent) return noSend('target_identity_changed');
+        }
+        if (callerStopped(caller, signal)) return noSend('caller_stopped');
+        if (!found.agent) return noSend(found.reason);
+        if (!canTakeTurn(found.agent)) return noSend('target_not_available');
+        registry = ctx.workspaceRegistry;
+        archived = registry?.archivedSessionIds;
+        if (!Array.isArray(archived)) return noSend('unsupported_native_contract');
+        if (archived.includes(to)) {
+          if (typeof registry.unarchiveSession !== 'function') return noSend('unarchive_unavailable');
+          try { await registry.unarchiveSession(to); }
+          catch { return { ...noSend('unarchive_outcome_unknown'), targetPreparation: 'unknown_do_not_resend' }; }
+          unarchived = true;
+        }
+      }
+      // Recheck the exact native owner after awaiting. Never deliver to a
+      // replacement agent or reissue unarchive if the target was re-archived.
+      if (callerStopped(caller, signal)) return noSend('caller_stopped');
+      if (!found.agent) return noSend(found.reason);
+      const current = targetIdentity(ctx, to);
+      if (current.agent !== found.agent) return noSend(current.reason ?? 'target_identity_changed');
+      if (!canTakeTurn(current.agent)) return noSend('target_not_available');
+      const currentArchived = ctx.workspaceRegistry?.archivedSessionIds;
+      if (!Array.isArray(currentArchived)) return noSend('unsupported_native_contract');
+      if (currentArchived.includes(to)) return noSend('archived');
+    }
+    if (!found.agent) return noSend(found.reason);
+    const { agent } = found;
+    if (need && !need(agent)) return noSend('recipient_no_longer_waiting');
+    if (strict) return strictSend(ctx, caller, { ...args, sessionId: to, message: body }, signal);
+    const message = { ...agentMessageWithSender(ctx, caller, body), id: messageId };
+    const baseline = agent.session.seq - 1;
+    if (!Number.isSafeInteger(baseline) || baseline < -1) return noSend('unsupported_native_contract');
+    let dispatched = true;
+    try { if (requestedMode === 'steer') agent.steer(message); else agent.followup(message); }
+    catch { dispatched = 'unknown'; }
+    const deliveryTarget = deliveryTargetOf(() => agent.session.snapshotEvents(), message.id, baseline);
+    let durable = 'unknown';
+    try { if (deliveryTarget !== 'unknown' && await ctx.sessions.flush(agent.session) === true) durable = true; } catch { /* retain exact uncertain admission */ }
+    return { accepted: dispatched === true && deliveryTarget !== 'unknown' ? true : 'unknown', dispatched,
+      sessionId: to, messageId: message.id, requestedMode, sinceSeq: baseline, deliveryTarget, durable,
+      ...(unarchived ? { unarchived: true } : {}) };
+  }
+
+  async function persistDelivery(row, field, caller, args, body, to, messageId, signal, need) {
+    // Reserve before touching the inbox. After ambiguous storage/dispatch or a
+    // crash, read the ID; never resubmit using another cursor or new operation.
+    await table.put(row.id, row);
+    let receipt;
+    try { receipt = await transport(caller, to, body, messageId, args, signal, need); }
+    catch { receipt = { accepted: 'unknown', dispatched: 'unknown', reason: 'dispatch_outcome_unknown' }; }
+    const result = { ...receipt, coordinationId: row.id, messageId,
+      ...(field === 'release' ? { recorded: true } : {}) };
+    try { await table.put(row.id, { ...row, [field]: { ...row[field], receipt: result } }); }
+    catch { return { ...result, recordResult: 'unknown_do_not_resend' }; }
+    return result;
+  }
+
+  async function execute(args, exec) {
+    const caller = exec.agent, signal = exec.signal;
+    if (closing || signal?.aborted || !caller || !text(caller.id, 256) || ctx.agents.get(caller.id) !== caller) return noSend('caller_stopped');
+    const action = args.action;
+    if (!actions.includes(action)) return noSend('no_coordination_operation');
+    if (action === 'read') {
+      if (!text(args.coordinationId, 64)) return noSend('exact_coordination_id_required');
+      const row = table.get(args.coordinationId);
+      return visible(row, caller.id) ? { dispatched: false, record: row } : noSend('no_participant_record');
+    }
+    if (action === 'record') {
+      if (!text(args.workKey, 200) || !text(args.evidence, 1200)) return noSend('work_ref_and_fact_required');
+      const id = idFor(['record', caller.id, args.workKey.trim()]);
+      const old = table.get(id);
+      if (old) return { ...noSend('already_recorded'), recorded: true, coordinationId: id };
+      await table.put(id, { id, kind: 'record', from: caller.id, workKey: args.workKey.trim(), evidence: args.evidence.trim() });
+      return { dispatched: false, recorded: true, coordinationId: id };
+    }
+    if (action === 'request' || action === 'handoff' || action === 'continuation') {
+      if (!text(args.sessionId, 256) || caller.id === args.sessionId || !text(args.nextAction, 1600) || !text(args.workKey, 200)) return noSend('exact_recipient_work_and_action_required');
+      const strict = strictCoordination(args);
+      if (action === 'continuation' && !strict) return noSend('exact_continuation_fence_required');
+      const ordinaryHandoff = action === 'handoff' && !strict;
+      const lookup = ordinaryHandoff ? null : liveTarget(ctx, args.sessionId);
+      if (lookup && !lookup.agent) return noSend(lookup.reason);
+      const owner = action === 'continuation' ? lookup.agent : caller;
+      const source = ordinaryHandoff ? handoffCitation(args) : workInput(owner.session, args.sourceSeq);
+      if (!ordinaryHandoff && !source) return noSend('native_work_input_required');
+      const workKey = args.workKey.trim();
+      const id = idFor([action, caller.id, args.sessionId, workKey]);
+      // Preserve an already-recorded legacy Router delivery across adoption.
+      const otherAction = ordinaryHandoff ? 'continuation' : action === 'continuation' ? 'handoff' : null;
+      const old = table.get(id) ?? (otherAction && args.messageId === workKey
+        ? table.get(idFor([otherAction, caller.id, args.sessionId, workKey])) : undefined);
+      if (old && (old.open.receipt?.dispatched !== false || old.open.receipt?.targetPreparation === 'unknown_do_not_resend')) return priorResult(old, old.open);
+      if (old && (old.nextAction !== args.nextAction.trim() || (args.messageId && old.open.messageId !== args.messageId))) return noSend('coordination_identity_conflict');
+      const messageId = args.messageId ?? `coord-${id}`;
+      const row = { id, kind: action, from: caller.id, to: args.sessionId, ...(source ? { source } : {}), workKey, nextAction: args.nextAction.trim(), open: { messageId } };
+      return persistDelivery(row, 'open', caller, args, openingText(row), row.to, messageId, signal);
+    }
+    if (!text(args.coordinationId, 64)) return noSend('exact_coordination_id_required');
+    const row = table.get(args.coordinationId);
+    if (!visible(row, caller.id) || !['request', 'handoff'].includes(row.kind)) return noSend('no_participant_record');
+    if (row.open.receipt?.accepted !== true) return noSend('opening_delivery_unconfirmed');
+    if (action === 'answer') {
+      if (row.kind !== 'request' || caller.id !== row.to) return noSend('no_open_request_to_answer');
+      if (row.answer) return priorResult(row, row.answer);
+      if (!['granted', 'declined', 'answered'].includes(args.outcome) || !text(args.evidence, 1200)) return noSend('decision_and_fact_required');
+      const messageId = `answer-${row.id}`;
+      const answer = { outcome: args.outcome, evidence: args.evidence.trim(), messageId };
+      return persistDelivery({ ...row, answer }, 'answer', caller, {},
+        `Decision on coordination ${row.id} (${row.workKey}): ${answer.outcome}\n${answer.evidence}\nNo receipt reply needed.`, row.from, messageId, signal);
+    }
+    // The holder alone records release. The other participant alone can arm a
+    // real blocked next action; neither can request a wake on the other's behalf.
+    const holder = row.kind === 'request' ? row.from : row.to;
+    const waiter = row.kind === 'request' ? row.to : row.from;
+    if (action === 'wait_release' || action === 'unwait_release') {
+      if (caller.id !== waiter || row.release) return noSend('not_waiter_or_already_released');
+      if (action === 'wait_release' && !text(args.nextAction, 1600)) return noSend('blocked_next_action_required');
+      if (action === 'wait_release' && row.wait) return { dispatched: false, recorded: true, coordinationId: row.id };
+      await table.put(row.id, { ...row, wait: action === 'wait_release' ? { cursor: caller.session.seq, nextAction: args.nextAction.trim() } : null });
+      return { dispatched: false, recorded: true, coordinationId: row.id };
+    }
+    if (caller.id !== holder || !text(args.evidence, 1200) || (row.kind === 'request' && row.answer?.outcome !== 'granted')) return noSend('release_requires_exact_holder_and_fact');
+    if (row.release) return { ...priorResult(row, row.release), recorded: true };
+    const release = { evidence: args.evidence.trim() };
+    const target = ctx.agents.get(waiter);
+    if (!observedWait(target?.session, row.wait)) {
+      await table.put(row.id, { ...row, wait: null, release: { ...release, receipt: noSend('record_only') } });
+      return { dispatched: false, recorded: true, coordinationId: row.id };
+    }
+    const messageId = `release-${row.id}`;
+    return persistDelivery({ ...row, wait: null, release: { ...release, messageId } }, 'release', caller, {},
+      `Resource release recorded for coordination ${row.id} (${row.workKey}): ${release.evidence}\nResume the previously waiting action after checking actual availability: ${row.wait.nextAction}\nNo receipt reply needed.`,
+      waiter, messageId, signal, agent => agent === target && observedWait(agent.session, row.wait));
+  }
+  return { execute: (args, exec) => serial(() => execute(args, exec)), close() { closing = true; return tail; } };
+}

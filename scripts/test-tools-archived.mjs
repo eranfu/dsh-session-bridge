@@ -20,7 +20,52 @@ import { registerBridgeTools } from '../src/tools.ts'
 function captureTools() {
   const tools = new Map()
   const ctx = {
+    // The coordination registrar injects storageDomain; the tool set cannot be
+    // registered without a scope that provides it.
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
     tools: { register: (tool) => { tools.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     workspaceRegistry: {
       // 'no-title'    → log exists but carries no title event / user message
       // 'gone'        → persistence open() throws (log missing)
@@ -109,6 +154,28 @@ function archiveHarness(initial = []) {
   const registered = new Map()
   const ctx = {
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     workspaceRegistry: {
       get archivedSessionIds() { return archive },
       async archiveSession(id, options) {
@@ -202,6 +269,28 @@ await test('resolveTitles: bridge-registered aliases win over log titles', async
   const tools2 = new Map()
   const ctx = {
     tools: { register: (tool) => { tools2.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     workspaceRegistry: { archivedSessionIds: ['sb-1'], list: () => [], get: () => undefined, resolveByPath: async () => undefined },
     sessionPersistence: {
       open: async () => ({
@@ -281,6 +370,28 @@ await test('resolveTitles: only the returned ids are read from persistence', asy
   const registered = new Map()
   const ctx = {
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     workspaceRegistry: {
       archivedSessionIds: ['a', 'b', 'c', 'd'],
       list: () => [],

@@ -40,7 +40,52 @@ function harness(events, { live = true } = {}) {
   const tools = new Map()
   const session = { header: { cwd: 'D:/code/example' }, snapshotEvents: () => events }
   const ctx = {
+    // The coordination registrar injects storageDomain; the tool set cannot be
+    // registered without a scope that provides it.
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
     tools: { register: (tool) => { tools.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     workspaceRegistry: {
       archivedSessionIds: [],
       list: () => [],

@@ -32,6 +32,35 @@ process.on('exit', () => {
 
 const mod = await import(pathToFileURL(BUNDLE).href)
 
+// Optional services every host provides to this plugin: the coordination record
+// owner needs a storage domain and an effect boundary to open it.
+function optionalServices(names) {
+  const child = {
+    effect(fn) {
+      const dispose = fn()
+      return () => { if (typeof dispose === 'function') dispose() }
+    },
+  }
+  if (names.includes('storageDomain')) {
+    child.storageDomain = {
+      open: async () => {
+        const rows = new Map()
+        return {
+          table: () => ({
+            async list() { return [...rows.values()] },
+            get(id) { return rows.get(id) },
+            async put(id, row) { rows.set(id, row); return row },
+            async insert(row) { rows.set(row.id, row); return row },
+            async query() { return [...rows.values()] },
+          }),
+          close: async () => {},
+        }
+      },
+    }
+  }
+  return child
+}
+
 const tools = new Map()
 const archive = []
 const calls = []
@@ -60,7 +89,7 @@ const ctx = {
   agents: { get: () => undefined, list: () => [] },
   // 可选服务注入：只有 webServer 存在时收藏路由才会挂上。
   inject: (names, callback) => {
-    const child = { effect: (fn) => fn() }
+    const child = optionalServices(names)
     if (names.includes('webServer')) {
       child.webServer = { register: (route) => { routes.push(route); return () => {} } }
     }
@@ -178,7 +207,7 @@ const ctx2 = {
   ...ctx,
   tools: { register: (tool) => { tools2.set(tool.name, tool) } },
   inject: (names, callback) => {
-    const child = {}
+    const child = optionalServices(names)
     if (names.includes('commands')) child.commands = { register: (definition) => { commands.push(definition) } }
     if (names.includes('configEditor')) {
       child.configEditor = {

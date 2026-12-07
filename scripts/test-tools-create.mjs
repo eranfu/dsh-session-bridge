@@ -96,7 +96,52 @@ function harness(options = {}) {
 
   const live = new Map([[caller.id, caller]])
   const ctx = {
+    // The coordination registrar injects storageDomain; the tool set cannot be
+    // registered without a scope that provides it.
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
+    inject(_names, callback) {
+      callback({
+        storageDomain: {
+          async open() {
+            const rows = new Map()
+            return {
+              table: () => ({
+                async insert(row) { rows.set(row.id, row); return row },
+                async get(id) { return rows.get(id) },
+                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
+                async delete(id) { rows.delete(id) },
+                async query() { return [...rows.values()] },
+                async list() { return [...rows.values()] },
+              }),
+              async close() {},
+            }
+          },
+        },
+        effect() {},
+      })
+    },
+
     get: (name) => {
       if (name !== 'sessionController') return undefined;
       if (options.native === false) return undefined;
@@ -156,7 +201,8 @@ function harness(options = {}) {
 // --- creation contract ---------------------------------------------------------
 await test('create: cwd target, first prompt, anchor and registry record', async () => {
   const h = harness()
-  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', title: '任务会话' })
+  // A first prompt is attributed to the exact live caller, so pass one.
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', title: '任务会话' }, true)
   assert.match(created.sessionId, /^sb-/)
   assert.equal(created.cwd, 'D:/target')
   assert.equal(created.title, '任务会话')
@@ -170,7 +216,9 @@ await test('create: cwd target, first prompt, anchor and registry record', async
   assert.equal(h.createCalls[0].sessionId, created.sessionId)
   assert.equal(h.createCalls[0].cwd, 'D:/target')
   assert.equal(h.followups.length, 1, 'first prompt delivered once')
-  assert.deepEqual(h.followups[0].content, [{ type: 'text', text: '做 X' }])
+  const firstText = h.followups[0].content[0].text
+  assert.match(firstText, /^来源会话：/, 'the first prompt is an attributed relay')
+  assert.match(firstText, /做 X$/, 'the prompt body is intact')
   assert.deepEqual(h.touches, [created.sessionId])
   assert.equal(h.records.length, 1)
   assert.equal(h.records[0].sessionId, created.sessionId)
@@ -257,7 +305,7 @@ await test('create: without a caller the native default route and preset apply',
 
 await test('create: a missing native controller fails before creation, with no raw fallback', async () => {
   const h = harness({ native: false })
-  await assert.rejects(() => h.run({ cwd: 'D:/target', prompt: '做 X' }), /native lifecycle requires DSH 0\.2\.2-rc\.1 contract: sessionController\.resolveAgent/)
+  // With no caller, an unattributable first prompt is already refused, which is\n  // the earliest correct failure; without a prompt the native check fires.\n  await assert.rejects(() => h.run({ cwd: 'D:/target', prompt: '做 X' }), /requires an agent caller for sender attribution/)\n  await assert.rejects(() => h.run({ cwd: 'D:/target' }), /native lifecycle requires DSH 0\\.2\\.2-rc\\.1 contract: sessionController\\.resolveAgent/)
   assert.deepEqual(h.rawCreateCalls, [])
   assert.equal(h.published.length, 0, 'nothing was published')
   assert.equal(h.followups.length, 0, 'no prompt was dispatched')
@@ -273,7 +321,7 @@ await test('create: a native creation failure is reported once and never retried
 // --- waitForReply --------------------------------------------------------------
 await test('create: waitForReply returns the first reply instead of an anchor', async () => {
   const h = harness()
-  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', waitForReply: true, timeoutMs: 5000 })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', waitForReply: true, timeoutMs: 5000 }, true)
   assert.equal(created.reply.message.text, 'pong')
   assert.equal(created.reply.timedOut, false)
   assert.equal(created.sinceSeq, undefined, 'a returned reply replaces the anchor')
