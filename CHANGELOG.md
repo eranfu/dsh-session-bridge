@@ -1,3 +1,30 @@
+# Unreleased
+
+- **Raise the DSH floor to `>=0.2.2-rc.1` and follow the native session lifecycle owner.**
+  DSH 0.2.2-rc.1 removed the plain `agents.create` / `agents.resume` restore path this
+  plugin used: sessions must be created and restored through the native Session
+  Controller, which also owns model selection (`agent.model.current` / `.select`)
+  and preset composition. Creating through `agents.create` additionally tied every
+  new ordinary session to this plugin's own fiber, so unloading or reloading the
+  plugin could stop sessions it did not really own.
+
+  Create and resume now go through that one owner (new `src/session-lifecycle.js`);
+  the inherited route and preset come from the native model owner instead of a
+  request-header copy, and `sessionController` + `llm` are declared in the plugin's
+  `inject` list. Every native capability is checked up front and fails with a clear
+  message; there is no raw-restore fallback, because a silent fallback would publish
+  an agent whose model route is unset.
+
+  Because the new code cannot run on a harness without that owner, the runtime floor
+  moves to `>=0.2.2-rc.1` in every place it is declared: the eight
+  `@deepseek-ai/dsh*` peers, `engines.dsh` in `package.json` and in the legacy
+  `dsh.plugin.json`, and the twelve dev ranges. Harnesses older than `0.2.2-rc.1` are
+  no longer supported and are refused at install time with `incompatible-version`;
+  that refusal is the intended behaviour, not a regression. The
+  `installModelSelection` arity fallback is deleted together with its only caller:
+  the controller owns selection now, so probing an obsolete installer would only mask
+  a missing owner.
+
 # 0.9.0
 
 - **修复 `session_bridge_segments` 的 `limit` 不生效（用户反馈）。** 处理函数算了 `limit` 却没有使用它：

@@ -1,3 +1,4 @@
+import { resumeNativeBridgeAgent } from './session-lifecycle.js';
 import { agentMessageWithSender } from './sender-attribution.js';
 import { requestedModeOf, deliveryTargetOf, deliveryFeedbackLines } from './send-delivery.js';
 /**
@@ -331,14 +332,8 @@ function registerResume(env: BridgeEnv): void {
       if (header === undefined) {
         throw new Error('session ' + JSON.stringify(args.sessionId) + ' is unknown (no live agent and no persisted log) — use session_bridge_find to locate existing sessions')
       }
-      const agents = env.ctx.agents as unknown as {
-        resume(options: { resumeSessionId: string; agentOptions?: Record<string, unknown> }): Promise<{ agent: LiveAgentLike }>
-      }
-      const agentOptions: Record<string, unknown> = {}
-      if (typeof args.provider === 'string' && args.provider !== '') agentOptions.provider = args.provider
-      if (typeof args.model === 'string' && args.model !== '') agentOptions.model = args.model
-      if (typeof args.reasoningEffort === 'string' && args.reasoningEffort !== '') agentOptions.reasoningEffort = args.reasoningEffort
-      const handle = await agents.resume({ resumeSessionId: args.sessionId, ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}) })
+      // [session-bridge-sender-patch 2026-11-03 -08:00] Empty raw restore left {{model}} undefined; native setup must precede queued work.
+      const agent = await resumeNativeBridgeAgent(env.ctx, args.sessionId, args)
       const headerCwd = header.cwd
       const resumeWorkspaceId = await attachSessionToWorkspace(env.ctx, args.sessionId as SessionId, headerCwd) ?? workspaceByPath(env.ctx, headerCwd)
       env.registry.record({
@@ -351,7 +346,7 @@ function registerResume(env: BridgeEnv): void {
         sessionId: args.sessionId,
         resumed: true,
         ...(headerCwd === undefined ? {} : { cwd: headerCwd }),
-        title: titleOf(sessionEvents(handle.agent.session)) ?? null,
+        title: titleOf(sessionEvents(agent.session)) ?? null,
       })
     },
   }))

@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionMonitor } from '../src/monitor.ts'
 import { registerBridgeTools } from '../src/tools.ts'
+import { modelOwner, nativeController } from './native-controller-fixture.mjs'
 
 let passed = 0
 let failed = 0
@@ -81,10 +82,11 @@ function harness(options = {}) {
       status: opts.status ?? 'running',
       options: { provider: 'test-provider', model: 'test-model' },
       ctx: tolerantCtx(),
+      model: modelOwner({ provider: 'test-provider', model: 'test-model' }),
       session: {
+        id,
         header: { cwd: opts.cwd ?? 'D:/work', ...(opts.header ?? {}) },
         snapshotEvents: () => opts.events ?? [],
-        requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model' } }),
       },
       ...(opts.inbox === undefined ? {} : { inbox: opts.inbox }),
       followup(message) { followups.push({ id, message }) },
@@ -96,23 +98,27 @@ function harness(options = {}) {
     return agent
   }
 
+  // The loop transfer creates its successor through the same native Session
+  // Controller path the create tool uses, so the fixture stubs that contract.
+  const native = nativeController({
+    createThrows: options.createThrows === true,
+    publish: (sessionId, cwd) => addAgent(sessionId, { status: 'running', events: [], cwd }),
+  })
+
   const ctx = {
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
+    get: (name) => (name === 'sessionController' ? native.controller : undefined),
+    llm: native.llm,
+    on: () => () => {},
     agents: {
       get: (id) => agents.get(id),
       list: () => [...agents.values()],
       roots: () => [...agents.values()].filter((agent) => roots.has(agent.id)),
       isOwnedBy: (id, owner) => ownership.get(id) === owner.id,
-      create: async (createOptions) => {
-        created.push(createOptions)
-        if (options.createThrows === true) throw new Error('create failed (stub)')
-        const agent = addAgent(createOptions.sessionId, { status: 'running', events: [] })
-        if (typeof createOptions.setup === 'function') await createOptions.setup(tolerantCtx())
-        return { agent }
-      },
+      create: async () => { throw new Error('raw agents.create must not be used') },
     },
     workspaceRegistry: { list: () => [], resolveByPath: async () => undefined, get: () => undefined },
-    agentPresets: { composeFrom: () => undefined, mount: async () => undefined },
+    agentPresets: { composedPreset: () => undefined, composeFrom: () => undefined, mount: async () => undefined },
     sessionPersistence: { open: async () => { throw new Error('not used') } },
     setInterval: () => 0,
     clearInterval: () => {},
@@ -124,6 +130,7 @@ function harness(options = {}) {
   return {
     ctx, registry, monitor, agents, roots, ownership, created, cancels, steers, followups, registered,
     addAgent,
+    get createCalls() { return native.calls.create },
     registerTools() { registerBridgeTools({ ctx, registry, monitor }); return registered },
   }
 }
@@ -139,8 +146,8 @@ await test('loop → transfer: successor created, old session cancelled, monitor
   h.monitor.start(baseConfig('main'))
   await h.monitor.tickNow()
 
-  assert.equal(h.created.length, 1, 'exactly one successor session')
-  const newId = h.created[0].sessionId
+  assert.equal(h.createCalls.length, 1, 'exactly one successor session')
+  const newId = h.createCalls[0].sessionId
   assert.notEqual(newId, 'main')
 
   const handoff = h.followups.find((item) => item.id === newId)
@@ -166,7 +173,7 @@ await test('loop detection is default-on and honours loopGuard:false', async () 
   h.addAgent('main', { events: [turnStart(0), userMsg(1, 'task'), assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main', { loopGuard: false }))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 0)
+  assert.equal(h.createCalls.length, 0)
   assert.equal(h.cancels.length, 0)
 })
 
@@ -175,7 +182,7 @@ await test('ordinary long reasoning does not trigger the guard', async () => {
   h.addAgent('main', { events: [turnStart(0), userMsg(1, 'task'), assistantReasoning(2, NORMAL_TEXT)] })
   h.monitor.start(baseConfig('main'))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 0)
+  assert.equal(h.createCalls.length, 0)
   assert.equal(h.cancels.length, 0)
 })
 
@@ -185,7 +192,7 @@ await test('an idle session is never judged as looping', async () => {
   h.addAgent('main', { status: 'idle', inbox: { nextTurn: [{}] }, events: [assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main'))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 0)
+  assert.equal(h.createCalls.length, 0)
   assert.equal(h.cancels.length, 0)
 })
 
@@ -199,7 +206,7 @@ await test('a running descendant is NOT cancelled and is listed in the handoff',
   await h.monitor.tickNow()
 
   assert.equal(h.cancels.filter((item) => item.id === 'sub-1').length, 0, 'descendant keeps running')
-  const newId = h.created[0].sessionId
+  const newId = h.createCalls[0].sessionId
   const text = JSON.stringify(h.followups.find((item) => item.id === newId).message)
   assert.ok(text.includes('sub-1'), 'descendant listed in the handoff')
   assert.ok(text.includes('子任务：抓取数据'), 'descendant task carried into the handoff')
@@ -235,7 +242,7 @@ await test('loopDescendants:ignore leaves descendants out of the handoff entirel
   await h.monitor.tickNow()
 
   assert.equal(h.cancels.filter((item) => item.id === 'sub-1').length, 0)
-  const newId = h.created[0].sessionId
+  const newId = h.createCalls[0].sessionId
   const text = JSON.stringify(h.followups.find((item) => item.id === newId).message)
   assert.equal(text.includes('sub-1'), false, 'descendant not mentioned')
 })
@@ -248,7 +255,7 @@ await test('a looping subagent is cancelled and the main session is steered (no 
   h.monitor.start(baseConfig('main'))
   await h.monitor.tickNow()
 
-  assert.equal(h.created.length, 0, 'a subagent loop never spawns a successor session')
+  assert.equal(h.createCalls.length, 0, 'a subagent loop never spawns a successor session')
   const stop = h.cancels.find((item) => item.id === 'sub-1')
   assert.ok(stop !== undefined, 'looping subagent cancelled')
   assert.ok(String(stop.cause.reason).includes('chain-of-thought loop (subagent)'))
@@ -271,7 +278,7 @@ await test('a subagent session that loops is only cancelled, never transferred',
   h.monitor.start(baseConfig('sub-1'))
   await h.monitor.tickNow()
 
-  assert.equal(h.created.length, 0, 'no successor for a subagent session')
+  assert.equal(h.createCalls.length, 0, 'no successor for a subagent session')
   const stop = h.cancels.find((item) => item.id === 'sub-1')
   assert.ok(stop !== undefined)
   assert.ok(String(stop.cause.reason).includes('subagent session'))
@@ -286,7 +293,7 @@ await test('transfer depth cap degrades to a plain cancel', async () => {
   h.addAgent('main', { events: [turnStart(0), userMsg(1, 'task'), assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main', { loopTransferDepth: 3, loopMaxTransfers: 3 }))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 0)
+  assert.equal(h.createCalls.length, 0)
   assert.ok(h.cancels.find((item) => item.id === 'main') !== undefined)
   assert.equal(h.monitor.list()[0].lastAction, 'loop-cancel')
 })
@@ -296,7 +303,7 @@ await test('loopTransfer:false only interrupts', async () => {
   h.addAgent('main', { events: [turnStart(0), userMsg(1, 'task'), assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main', { loopTransfer: false }))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 0)
+  assert.equal(h.createCalls.length, 0)
   assert.equal(h.monitor.list()[0].lastAction, 'loop-cancel')
 })
 
@@ -319,9 +326,9 @@ await test('loopMinHits requires consecutive polls with the same signature', asy
   h.addAgent('main', { events: [turnStart(0), userMsg(1, 'task'), assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main', { loopMinHits: 2 }))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 0, 'first hit is below the threshold')
+  assert.equal(h.createCalls.length, 0, 'first hit is below the threshold')
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 1, 'second consecutive hit fires')
+  assert.equal(h.createCalls.length, 1, 'second consecutive hit fires')
 })
 
 await test('loopAutoMonitor:false leaves the successor unwatched', async () => {
@@ -329,7 +336,7 @@ await test('loopAutoMonitor:false leaves the successor unwatched', async () => {
   h.addAgent('main', { events: [turnStart(0), userMsg(1, 'task'), assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main', { loopAutoMonitor: false }))
   await h.monitor.tickNow()
-  assert.equal(h.created.length, 1)
+  assert.equal(h.createCalls.length, 1)
   assert.equal(h.monitor.list().length, 0)
 })
 

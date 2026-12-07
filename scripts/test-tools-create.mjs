@@ -4,16 +4,21 @@
  *
  * The create path was refactored into a shared `createBridgeSession()` because the
  * watchdog's loop transfer must create its successor session EXACTLY the same way
- * the tool does (target cwd resolution → model inheritance → agents.create + setup
- * → workspace accounting → registry record → optional first prompt + anchor). A
- * silent divergence there would produce successor sessions missing a field or with
- * the wrong accounting, so the tool's contract is pinned here against a stub host.
+ * the tool does (target cwd resolution → native creation → workspace accounting →
+ * registry record → optional first prompt + anchor). A silent divergence there
+ * would produce successor sessions missing a field or with the wrong accounting.
+ *
+ * Creation goes through the Host's native Session Controller (src/session-lifecycle.js),
+ * so this harness stubs that contract instead of `agents.create`: the created agent
+ * carries its own model owner (current/select), and a caller's route is inherited
+ * from that owner rather than from a request header. There is no raw `agents.create`
+ * fallback — a missing native capability must fail before anything is published.
  *
  * Drives the real registered handler via Node type stripping: `npm test`.
  */
 import assert from 'node:assert/strict'
 import { registerBridgeTools } from '../src/tools.ts'
-import { installModelSelectionCompat } from '../src/session-create.ts'
+import { modelOwner, nativeController } from './native-controller-fixture.mjs'
 
 let passed = 0
 let failed = 0
@@ -42,46 +47,65 @@ function tolerantCtx() {
 }
 
 const WS = { id: 'ws-1', path: 'D:/ws-one', sessionIds: [] }
+const CALLER_ROUTE = { provider: 'caller-provider', model: 'caller-model', reasoningEffort: 'high' }
 
 function harness(options = {}) {
   const registered = new Map()
   const events = []
-  const createCalls = []
   const records = []
   const touches = []
-  const composed = []
-  const mounted = []
   const followups = []
   const attached = []
+  const rawCreateCalls = []
 
-  const agent = {
-    id: 'sb-stub',
+  const caller = {
+    id: 'caller',
     status: 'running',
-    options: {},
     ctx: tolerantCtx(),
+    model: modelOwner(CALLER_ROUTE),
     session: {
+      id: 'caller',
       header: { cwd: options.callerCwd ?? 'D:/caller' },
-      snapshotEvents: () => events,
-      requestHeader: () => ({ config: { provider: 'caller-provider', model: 'caller-model', reasoningEffort: 'high' } }),
-    },
-    followup(message) {
-      followups.push(message)
-      // Simulate the model answering the first prompt: the tool's wait must see a
-      // NEW event after the baseline it captured before the prompt was sent.
-      events.push({ seq: events.length, time: Date.now(), type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'pong' }] } } })
+      snapshotEvents: () => [],
     },
   }
 
+  const published = []
+  const native = nativeController({
+    createThrows: options.createThrows === true,
+    publish(sessionId, cwd) {
+      const agent = {
+        id: sessionId,
+        status: 'idle',
+        ctx: tolerantCtx(),
+        session: {
+          header: { cwd },
+          snapshotEvents: () => events,
+        },
+        followup(message) {
+          followups.push(message)
+          // Simulate the model answering the first prompt: the tool's wait must see a
+          // NEW event after the baseline it captured before the prompt was sent.
+          events.push({ seq: events.length, time: Date.now(), type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'pong' }] } } })
+        },
+      }
+      published.push(agent)
+      return agent
+    },
+  })
+
+  const live = new Map([[caller.id, caller]])
   const ctx = {
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
+    get: (name) => (name === 'sessionController' && options.native !== false ? native.controller : undefined),
+    llm: native.llm,
     agents: {
-      get: () => undefined,
-      list: () => [],
-      create: async (createOptions) => {
-        createCalls.push(createOptions)
-        if (typeof createOptions.setup === 'function') await createOptions.setup(tolerantCtx())
-        return { agent }
-      },
+      get: (id) => live.get(id),
+      list: () => [...live.values()],
+      // Kept only to prove the bridge never falls back to raw creation.
+      create: async (createOptions) => { rawCreateCalls.push(createOptions); throw new Error('raw agents.create must not be used') },
+      roots: () => [...live.values()],
+      isOwnedBy: () => false,
     },
     workspaceRegistry: {
       get: (id) => (id === WS.id ? WS : undefined),
@@ -91,13 +115,15 @@ function harness(options = {}) {
         : undefined),
     },
     agentPresets: {
-      composeFrom: (_agentCtx, parentCtx) => { composed.push(parentCtx); return 'composed' },
-      mount: async (_agentCtx, id) => { mounted.push(id) },
+      composedPreset: () => 'caller-preset',
+      composeFrom: () => 'caller-preset',
+      mount: async () => undefined,
     },
     sessionPersistence: { open: async () => { throw new Error('not used') } },
     setInterval: () => 0,
     clearInterval: () => {},
     effect: () => {},
+    on: () => () => {},
   }
   const registry = {
     record(entry) { records.push(entry) },
@@ -107,12 +133,14 @@ function harness(options = {}) {
     persist: async () => {},
   }
   const monitor = { dispose() {}, start() {}, stop: () => false, list: () => [] }
-  registerBridgeTools({ ctx, registry, monitor })
+  const favorites = { list: async () => [], has: async () => false, set: async () => ({ sessionIds: [], updatedAt: 0 }) }
+  registerBridgeTools({ ctx, registry, monitor, favorites, policy: { loopGuard: false }, archive: {} })
   return {
-    tools: registered, agent, events, createCalls, records, touches, composed, mounted, followups, attached,
+    registered, caller, native, published, records, touches, followups, attached, rawCreateCalls,
+    get createCalls() { return native.calls.create },
     async run(args, withCaller = false) {
       const exec = {
-        ...(withCaller ? { agent: { ctx: tolerantCtx(), session: agent.session } } : {}),
+        ...(withCaller ? { agent: caller } : {}),
         signal: new AbortController().signal,
       }
       return registered.get('session_bridge_create').execute(args, exec)
@@ -135,8 +163,7 @@ await test('create: cwd target, first prompt, anchor and registry record', async
 
   assert.equal(h.createCalls.length, 1)
   assert.equal(h.createCalls[0].sessionId, created.sessionId)
-  assert.equal(h.createCalls[0].meta.cwd, 'D:/target')
-  assert.deepEqual(h.createCalls[0].meta.agentPreset, undefined)
+  assert.equal(h.createCalls[0].cwd, 'D:/target')
   assert.equal(h.followups.length, 1, 'first prompt delivered once')
   assert.deepEqual(h.followups[0].content, [{ type: 'text', text: '做 X' }])
   assert.deepEqual(h.touches, [created.sessionId])
@@ -145,6 +172,7 @@ await test('create: cwd target, first prompt, anchor and registry record', async
   assert.equal(h.records[0].source, 'create')
   assert.equal(h.records[0].title, '任务会话')
   assert.equal(h.records[0].cwd, 'D:/target')
+  assert.deepEqual(h.rawCreateCalls, [], 'creation never falls back to raw agents.create')
 })
 
 await test('create: no prompt means no followup, no anchor and no touch', async () => {
@@ -190,35 +218,51 @@ await test('create: with no target and no caller cwd it refuses to guess', async
   assert.equal(h.createCalls.length, 0)
 })
 
-// --- model / preset inheritance ------------------------------------------------
-await test('create: model selection is inherited from the caller conversation', async () => {
+// --- model / preset inheritance through the native owner -----------------------
+await test('create: the caller route is inherited from the native model owner', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target' }, true)
-  assert.deepEqual(h.createCalls[0].agentOptions, { provider: 'caller-provider', model: 'caller-model', reasoningEffort: 'high' })
-  assert.equal(h.composed.length, 1, 'caller presets are composed when no explicit preset is requested')
-  assert.deepEqual(h.mounted, [])
+  assert.deepEqual(h.published[0].model.current(), CALLER_ROUTE, 'created agent starts on the caller route')
+  assert.equal(h.records[0].provider, CALLER_ROUTE.provider)
+  assert.equal(h.records[0].model, CALLER_ROUTE.model)
+  assert.deepEqual(h.native.calls.compose, ['caller-preset'], 'the caller composition is reused')
 })
 
 await test('create: explicit model overrides beat the caller conversation', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target', provider: 'p2', model: 'm2', reasoningEffort: 'low' }, true)
-  assert.deepEqual(h.createCalls[0].agentOptions, { provider: 'p2', model: 'm2', reasoningEffort: 'low' })
+  assert.deepEqual(h.published[0].model.current(), { provider: 'p2', model: 'm2', reasoningEffort: 'low' })
+  assert.deepEqual(h.native.calls.requireModel, [{ sessionId: h.published[0].id, provider: 'p2', model: 'm2', reasoningEffort: 'low' }],
+    'the native command owner validates the requested route')
 })
 
-await test('create: an explicit agentPreset is mounted instead of joining the caller', async () => {
+await test('create: an explicit agentPreset composes that preset instead of the caller one', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target', agentPreset: 'reviewer' }, true)
-  assert.equal(h.createCalls[0].meta.agentPreset, 'reviewer')
-  assert.deepEqual(h.mounted, ['reviewer'])
-  assert.equal(h.composed.length, 0, 'an explicit preset must not also join the caller composition')
+  assert.deepEqual(h.native.calls.compose, ['reviewer'])
 })
 
-await test('create: without a caller nothing is inherited and no preset is mounted', async () => {
+await test('create: without a caller the native default route and preset apply', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target' })
-  assert.deepEqual(h.createCalls[0].agentOptions, {})
-  assert.equal(h.composed.length, 0)
-  assert.equal(h.mounted.length, 0)
+  assert.deepEqual(h.published[0].model.current(), { provider: 'default-provider', model: 'default-model' })
+  assert.deepEqual(h.native.calls.compose, [undefined], 'no caller composition is borrowed')
+  assert.deepEqual(h.native.calls.requireModel, [], 'no override was requested')
+})
+
+await test('create: a missing native controller fails before creation, with no raw fallback', async () => {
+  const h = harness({ native: false })
+  await assert.rejects(() => h.run({ cwd: 'D:/target', prompt: '做 X' }), /native lifecycle requires DSH 0\.2\.2-rc\.1 contract: sessionController\.resolveAgent/)
+  assert.deepEqual(h.rawCreateCalls, [])
+  assert.equal(h.published.length, 0, 'nothing was published')
+  assert.equal(h.followups.length, 0, 'no prompt was dispatched')
+})
+
+await test('create: a native creation failure is reported once and never retried', async () => {
+  const h = harness({ createThrows: true })
+  await assert.rejects(() => h.run({ cwd: 'D:/target' }), /create failed \(stub\)/)
+  assert.deepEqual(h.rawCreateCalls, [])
+  assert.equal(h.followups.length, 0)
 })
 
 // --- waitForReply --------------------------------------------------------------
@@ -235,60 +279,6 @@ await test('create: waitForReply without a prompt neither waits nor returns an a
   const created = await h.run({ cwd: 'D:/target', waitForReply: true, timeoutMs: 1 })
   assert.equal(created.reply, undefined)
   assert.equal(created.sinceSeq, undefined)
-})
-
-// --- host-signature compat: installModelSelection (0.2.2-alpha.3 breaking change) ---
-// Upstream changed `installModelSelection(agentCtx, selection)` (<= 0.2.1-rc.x) into
-// `installModelSelection(agentCtx)` (>= 0.2.2-alpha.3): the selection moved to
-// AgentModel + the durable `modelSelection` projection, and the installer now only
-// attaches the model-switch notice listener. Passing the old second argument is
-// silently ignored, so the plugin MUST branch on arity instead of trusting that the
-// extra argument still does something — otherwise a caller-inherited route quietly
-// stops being applied on the old hosts (and the intent disappears on the new ones).
-await test('compat: the two-argument installer receives the caller selection', async () => {
-  const calls = []
-  const selection = { current: { provider: 'p1', model: 'm1', reasoningEffort: 'high' } }
-  const install = function (agentCtx, sel) { calls.push([agentCtx, sel]) }
-  const ctx = { id: 'agent-ctx' }
-  assert.equal(installModelSelectionCompat(install, ctx, selection), true)
-  assert.deepEqual(calls, [[ctx, selection]])
-})
-
-await test('compat: the one-argument installer is called without the selection', async () => {
-  const calls = []
-  const selection = { current: { provider: 'p1', model: 'm1' } }
-  // Arity 1 is exactly the 0.2.2-alpha.3 shape.
-  const install = function (agentCtx) { calls.push(agentCtx) }
-  const ctx = { id: 'agent-ctx' }
-  assert.equal(installModelSelectionCompat(install, ctx, selection), true)
-  assert.deepEqual(calls, [ctx])
-  assert.equal(install.length, 1, 'the control case must really be arity 1')
-})
-
-await test('compat: a throwing installer reports false so the caller can fall back', async () => {
-  const original = console.warn
-  const warned = []
-  console.warn = (...args) => { warned.push(args.join(' ')) }
-  try {
-    const install = function (agentCtx) { throw new Error('no such service') }
-    assert.equal(installModelSelectionCompat(install, {}, { current: undefined }), false)
-    assert.match(warned.at(-1) ?? '', /installModelSelection failed/)
-  } finally {
-    console.warn = original
-  }
-})
-
-await test('compat: an absent installer reports false', async () => {
-  assert.equal(installModelSelectionCompat(undefined, {}, { current: undefined }), false)
-})
-
-// Characterizes the host the plugin is BUILT against: if upstream ever restores a
-// two-argument installer, this assertion is the reminder to re-read both paths.
-await test('compat: the installed dsh-agent installer signature is understood', async () => {
-  const agentApi = await import('@deepseek-ai/dsh-agent')
-  const install = agentApi.installModelSelection
-  assert.equal(typeof install, 'function', 'dsh-agent must export installModelSelection')
-  assert.ok([1, 2].includes(install.length), 'installer arity must be 1 (>=0.2.2-alpha.3) or 2 (<=0.2.1-rc.x), got ' + String(install.length))
 })
 
 console.log('')

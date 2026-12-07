@@ -29,7 +29,7 @@ export { Config }
 export const name = 'dsh-session-bridge'
 
 /** Services required before mounting. */
-export const inject = ['sessions', 'agents', 'sessionPersistence', 'workspaceRegistry', 'agentPresets', 'tools', 'timer']
+export const inject = ['sessionController', 'llm', 'sessions', 'agents', 'sessionPersistence', 'workspaceRegistry', 'agentPresets', 'tools', 'timer']
 
 /**
  * 本部署是否接受写回配置：有 `configEditor` 才能持久化（没有时设置页只展示、

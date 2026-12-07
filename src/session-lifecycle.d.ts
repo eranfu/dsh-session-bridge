@@ -1,0 +1,21 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type { LiveAgentLike } from './core.ts';
+
+export interface BridgeModelOverrides {
+  provider?: string;
+  model?: string;
+  reasoningEffort?: string;
+}
+export interface BridgeNativeCreateOptions extends BridgeModelOverrides {
+  sessionId: string;
+  cwd: string;
+  agentPreset?: string;
+  caller?: { ctx: Context; session: unknown };
+}
+export interface BridgeNativeSelection {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+}
+export function resumeNativeBridgeAgent(ctx: Context, sessionId: string, options?: BridgeModelOverrides): Promise<LiveAgentLike>;
+export function createNativeBridgeAgent(ctx: Context, options: BridgeNativeCreateOptions): Promise<{ agent: LiveAgentLike; selection: BridgeNativeSelection }>;
