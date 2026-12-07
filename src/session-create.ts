@@ -46,6 +46,8 @@ export interface CreateBridgeSessionOptions extends TargetCwdArgs {
   title?: string
   prompt?: string
   agentPreset?: string
+  teamwork?: boolean
+  requiredConnectors?: string[]
   provider?: string
   model?: string
   reasoningEffort?: string
@@ -54,6 +56,7 @@ export interface CreateBridgeSessionOptions extends TargetCwdArgs {
 }
 
 export interface CreatedBridgeSession {
+  settings: { agentPreset?: string; selection: { provider: string; model: string; reasoningEffort?: string }; teamwork?: boolean; connectors: { id: string; state: string }[]; firstPrompt: string }
   sessionId: string
   cwd: string
   workspaceId?: string
@@ -108,7 +111,9 @@ export async function createBridgeSession(
   // 发送 prompt 之前的日志锚点：交还调用方，供之后精确 wait 取回首条回复。
   // 新建会话的 maxSeq 为 -1（尚无事件），所以"未发送"用 undefined 哨兵而不是数值比较。
   let baselineSeq: number | undefined
-  if (firstInput !== undefined) {
+  const connectors = handle.checkConnectors();
+const firstPrompt = !firstInput ? "not-requested" : entered.workingDirectoryError ? "withheld-directory" : connectors.some(row => row.state !== "configured") ? "withheld-connectors" : "submitted";
+if (firstInput !== undefined && firstPrompt === "submitted") {
     baselineSeq = maxSeq(sessionEvents(agent.session))
     agent.followup(firstInput as unknown as Parameters<LiveAgentLike['followup']>[0])
     registry.touch(sessionId)
@@ -118,6 +123,7 @@ export async function createBridgeSession(
     sessionId,
     cwd: targetCwd,
     ...(workspaceId === undefined ? {} : { workspaceId }),
+    settings: { selection: handle.selection, ...(handle.teamwork === undefined ? {} : { teamwork: handle.teamwork }), ...(handle.agentPreset === undefined ? {} : { agentPreset: handle.agentPreset }), connectors, firstPrompt },
     agent,
     ...bridgeTargetFields(entered),
     ...(baselineSeq === undefined ? {} : { baselineSeq }),

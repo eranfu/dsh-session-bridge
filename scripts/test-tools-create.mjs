@@ -17,6 +17,9 @@
  * Drives the real registered handler via Node type stripping: `npm test`.
  */
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { registerBridgeTools } from '../src/tools.ts'
 import { modelOwner, nativeController } from './native-controller-fixture.mjs'
 
@@ -90,6 +93,9 @@ function harness(options = {}) {
         },
       }
       published.push(agent)
+      // rc.5 create publishes the agent first; the adapter then reads it back
+      // through ctx.agents.get(), so it must be live at that point.
+      live.set(sessionId, agent)
       return agent
     },
   })
@@ -120,29 +126,21 @@ function harness(options = {}) {
       })
     },
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
-    inject(_names, callback) {
-      callback({
-        storageDomain: {
-          async open() {
-            const rows = new Map()
-            return {
-              table: () => ({
-                async insert(row) { rows.set(row.id, row); return row },
-                async get(id) { return rows.get(id) },
-                async update(id, patch) { const row = rows.get(id); if (row) Object.assign(row, patch); return row },
-                async delete(id) { rows.delete(id) },
-                async query() { return [...rows.values()] },
-                async list() { return [...rows.values()] },
-              }),
-              async close() {},
-            }
-          },
-        },
-        effect() {},
-      })
-    },
 
     get: (name) => {
+      if (name === 'teamConnectorReadback') {
+        // Absent unless a test supplies it: absence must read as unobserved.
+        if (options.connectors === undefined) return undefined;
+        return { inspectRequired: () => options.connectors };
+      }
+      if (name === 'workingDirectory' && options.directoryFails === true) {
+        // Present only for the failure case: entering the directory throws, which
+        // must withhold the first prompt rather than send it somewhere else.
+        return {
+          async set(_agent, dir) { throw new Error('cannot enter ' + dir) },
+          get: () => 'X:/elsewhere',
+        };
+      }
       if (name !== 'sessionController') return undefined;
       if (options.native === false) return undefined;
       // create({ title }) also reaches the official rename service.
@@ -157,13 +155,18 @@ function harness(options = {}) {
       roots: () => [...live.values()],
       isOwnedBy: () => false,
     },
-    workspaceRegistry: {
-      get: (id) => (id === WS.id ? WS : undefined),
-      list: () => [WS],
-      resolveByPath: async (cwd) => (cwd === WS.path
-        ? { id: WS.id, path: WS.path, attachSession: async (sessionId) => { attached.push(sessionId) } }
-        : undefined),
-    },
+    workspaceRegistry: (() => {
+      // A test may point the workspace at a real temporary directory.
+      const ws = options.workspacePath === undefined ? WS : { ...WS, path: options.workspacePath }
+      return {
+        get: (id) => (id === ws.id ? ws : undefined),
+        list: () => [ws],
+        resolveByPath: async (cwd) => (cwd === ws.path
+          ? { id: ws.id, path: ws.path, attachSession: async (sessionId) => { attached.push(sessionId) } }
+          : undefined),
+        archivedSessionIds: [],
+      }
+    })(),
     agentPresets: {
       composedPreset: () => 'caller-preset',
       composeFrom: () => 'caller-preset',
@@ -271,36 +274,84 @@ await test('create: with no target and no caller cwd it refuses to guess', async
   assert.equal(h.createCalls.length, 0)
 })
 
-// --- model / preset inheritance through the native owner -----------------------
-await test('create: the caller route is inherited from the native model owner', async () => {
+// --- model / preset ownership through the native create entry -------------------
+// The native create entry owns blank-root composition: the bridge does not borrow
+// the caller's route or preset for a new session, and an explicit request is
+// validated by the target's own model owner before any first prompt.
+await test('create: omitting model settings uses the new session default, not the caller', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target' }, true)
-  assert.deepEqual(h.published[0].model.current(), CALLER_ROUTE, 'created agent starts on the caller route')
-  assert.equal(h.records[0].provider, CALLER_ROUTE.provider)
-  assert.equal(h.records[0].model, CALLER_ROUTE.model)
-  assert.deepEqual(h.native.calls.compose, ['caller-preset'], 'the caller composition is reused')
+  assert.deepEqual(h.published[0].model.current(), { provider: 'default-provider', model: 'default-model' },
+    'the caller route is not inherited')
+  assert.equal(h.records[0].provider, 'default-provider')
+  assert.equal(h.records[0].model, 'default-model')
+  assert.deepEqual(h.native.calls.requireModel, [], 'nothing was overridden')
 })
 
-await test('create: explicit model overrides beat the caller conversation', async () => {
+await test('create: an explicit route is applied to the new session and validated', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target', provider: 'p2', model: 'm2', reasoningEffort: 'low' }, true)
   assert.deepEqual(h.published[0].model.current(), { provider: 'p2', model: 'm2', reasoningEffort: 'low' })
   assert.deepEqual(h.native.calls.requireModel, [{ sessionId: h.published[0].id, provider: 'p2', model: 'm2', reasoningEffort: 'low' }],
-    'the native command owner validates the requested route')
+    'the target model owner validates the requested route')
 })
 
-await test('create: an explicit agentPreset composes that preset instead of the caller one', async () => {
+await test('create: an explicit agentPreset is requested and read back', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target', agentPreset: 'reviewer' }, true)
-  assert.deepEqual(h.native.calls.compose, ['reviewer'])
+  assert.deepEqual(h.native.calls.create.map((call) => call.agentPreset), ['reviewer'])
 })
 
-await test('create: without a caller the native default route and preset apply', async () => {
+await test('create: without a preset the native default applies and no preset is asserted', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target' })
   assert.deepEqual(h.published[0].model.current(), { provider: 'default-provider', model: 'default-model' })
-  assert.deepEqual(h.native.calls.compose, [undefined], 'no caller composition is borrowed')
+  assert.deepEqual(h.native.calls.create.map((call) => call.agentPreset), [undefined], 'no caller preset is borrowed')
   assert.deepEqual(h.native.calls.requireModel, [], 'no override was requested')
+})
+
+// --- first prompt is withheld rather than sent into a broken session ----------
+await test('create: the settings readback names every field the caller needs', async () => {
+  const h = harness()
+  const created = await h.run({ cwd: 'D:/target', provider: 'p2', model: 'm2' }, true)
+  assert.ok(created.settings !== undefined, 'the readback is reported')
+  assert.equal(created.settings.firstPrompt, 'not-requested', 'no prompt was asked for')
+  assert.deepEqual(created.settings.selection, { provider: 'p2', model: 'm2' })
+  assert.deepEqual(created.settings.connectors, [])
+  assert.equal(created.settings.teamwork, undefined, 'unrequested Team mode is absent, not false')
+})
+
+await test('create: a missing connector withholds the first prompt instead of sending it', async () => {
+  const h = harness({ connectors: [{ id: 'github', state: 'not-enabled' }] })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'withheld-connectors')
+  assert.deepEqual(created.settings.connectors, [{ id: 'github', state: 'not-enabled' }])
+  assert.equal(h.followups.length, 0, 'the assignment was not dispatched into a session that cannot do it')
+})
+
+await test('create: a configured connector lets the first prompt through', async () => {
+  const h = harness({ connectors: [{ id: 'github', state: 'configured' }] })
+  const created = await h.run({ cwd: 'D:/target', prompt: '做 X', requiredConnectors: ['github'] }, true)
+  assert.equal(created.settings.firstPrompt, 'submitted')
+  assert.equal(h.followups.length, 1, 'the assignment was dispatched')
+})
+
+await test('create: a working-directory failure withholds the first prompt', async () => {
+  // A real directory tree, because the planner resolves paths on disk.
+  const root = mkdtempSync(join(tmpdir(), 'sb-create-dir-'))
+  const workspacePath = join(root, 'project')
+  const subPath = join(workspacePath, 'packages', 'app')
+  mkdirSync(subPath, { recursive: true })
+  try {
+    const h = harness({ directoryFails: true, workspacePath })
+    const created = await h.run({ workspaceId: 'ws-1', cwd: subPath, prompt: '做 X' }, true)
+    assert.equal(created.settings.firstPrompt, 'withheld-directory',
+      'the assignment is withheld when the session could not enter its directory')
+    assert.equal(h.followups.length, 0, 'nothing was dispatched into the wrong directory')
+    assert.ok(created.workingDirectoryError !== undefined, 'the failure is reported for the caller')
+  } finally {
+    rmSync(root, { recursive: true, force: false })
+  }
 })
 
 await test('create: a missing native controller fails before creation, with no raw fallback', async () => {

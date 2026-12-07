@@ -243,45 +243,47 @@ export async function resumeNativeBridgeAgent(ctx, sessionId, options = {}) {
   }
 }
 
-/** Create with native mutable selection and a durable identity for the actual preset. */
+/** [session-bridge-sender-patch 2026-12-01 -06:00] The previous adapter selected the caller's
+ * model and preset when create omitted them. rc.5 sessionController.create owns blank-root
+ * composition; use its public entry and the target's local model owner before any handoff.
+ * Tests use synthetic owners, not a live session or proof of SDK tool availability. */
 export async function createNativeBridgeAgent(ctx, options) {
-  const native = nativeOwner(ctx);
-  const requestedPreset = typeof options.agentPreset === 'string' && options.agentPreset.trim() !== '' ? options.agentPreset.trim() : undefined;
-  let caller;
-  let inheritedSelection;
-  let inheritedPreset;
-  if (options.caller !== undefined) {
-    const session = options.caller.session;
-    caller = ctx.agents.get(session?.id ?? session?.header?.id);
-    if (caller === undefined || caller.session !== session) {
-      throw new Error('session bridge create requires the exact live caller; refusing to invent inherited selection');
-    }
-    inheritedSelection = selectionOf(caller);
-    requireMethod(ctx.agentPresets, 'composedPreset', 'agentPresets');
-    inheritedPreset = ctx.agentPresets.composedPreset(caller.ctx);
+  const controller = ctx.get('sessionController');
+  requireMethod(controller, 'create', 'sessionController');
+  if (options.caller && ctx.agents.get(options.caller.session.id)?.session !== options.caller.session) {
+    throw new Error('session bridge create requires the exact live caller');
   }
-  const composition = await native.agents.composeAgent(requestedPreset ?? inheritedPreset);
-  const overrides = overridesOf(options);
-  // [session-bridge-sender-patch 2026-11-10 -06:00] Host AgentService.create
-  // traces ownership to the accessing fiber. The old bridge call therefore made
-  // ordinary sessions children of the replaceable bridge plugin. AgentLoop's
-  // owner cleanup awaits whenIdle; an agent awaiting its owner's HMR/install can
-  // form a cycle while PluginManager retains the profile lock. Use the existing
-  // ordinary-session owner (also used for resume), not root ctx/timeout/detach.
-  // Its createAgent keeps setup before publication, so inherited/explicit model
-  // intent still precedes any first request. Offline owner tests cover this edge;
-  // already-live old-owner agents are NOT transferred or stopped by this change.
-  const agent = await native.agents.createAgent(options.sessionId, options.cwd, {
-    ...composition,
-    setup: async (agentCtx, agent) => {
-      // Native create starts with default options; preserve the old inherited
-      // route even for preset initializers that read model.current during mount,
-      // not just for the first request after publication.
-      if (inheritedSelection !== undefined) modelOf(agent).select(inheritedSelection);
-      const commit = await composition.setup(agentCtx, agent);
-      if (Object.keys(overrides).length > 0) await selectOverrides(ctx, native, agent, overrides);
-      return commit;
-    },
-  });
-  return { agent, selection: selectionOf(agent) };
+  const { sessionId, cwd, agentPreset, teamwork } = options;
+  const required = options.requiredConnectors === undefined ? [] : options.requiredConnectors;
+  if (!Array.isArray(required) || required.some(id => typeof id !== 'string' || !id.trim() || id.trim() !== id)) throw new TypeError('requiredConnectors must contain connector ids');
+  const ids = [...new Set(required)];
+  const teams = ctx.get('agentTeams');
+  if (teamwork !== undefined) {
+    if (typeof teamwork !== 'boolean') throw new TypeError('teamwork must be boolean');
+    requireMethod(teams, 'setEnabled', 'agentTeams');
+    requireMethod(teams, 'isEnabled', 'agentTeams');
+  }
+  const created = await controller.create({ sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }) });
+  const agent = ctx.agents.get(created.sessionId);
+  try {
+    if (created.sessionId !== sessionId || !agent || agent.session.header.origin === 'subagent') throw new Error('unexpected created identity');
+    if (agentPreset !== undefined && created.agentPreset !== agentPreset) throw new Error('preset readback mismatch');
+    const overrides = overridesOf(options);
+    if (Object.keys(overrides).length) await selectOverrides(ctx, nativeOwner(ctx), agent, overrides);
+    if (teamwork !== undefined && teams.isEnabled(agent) !== teamwork) await teams.setEnabled(agent, teamwork);
+    const actualTeam = teams?.isEnabled?.(agent);
+    if (teamwork !== undefined && actualTeam !== teamwork) throw new Error('teamwork readback mismatch');
+    // Read on demand, after directory setup and immediately before first delivery. No access
+    // is requested; malformed, missing or unreadable owner results never confirm a dependency.
+    function checkConnectors() {
+      if (!ids.length) return [];
+      let rows;
+      try { rows = ctx.get('teamConnectorReadback')?.inspectRequired(agent, ids); } catch { /* unavailable */ }
+      return ids.map((id, i) => ({ id, state: Array.isArray(rows) && rows.length === ids.length && rows[i]?.id === id &&
+        ['configured','unknown-connector','not-enabled','no-visible-operation'].includes(rows[i]?.state) ? rows[i].state : 'unobserved' }));
+    }
+    return { agent, selection: selectionOf(agent), agentPreset: created.agentPreset, teamwork: actualTeam, checkConnectors };
+  } catch (cause) {
+    throw new Error('session already created: ' + created.sessionId + '; setup failed before first prompt; do not recreate: ' + cause.message, { cause });
+  }
 }
