@@ -615,6 +615,7 @@ function registerRead(env: BridgeEnv): void {
 }
 
 interface FindArgs {
+  includeArchived?: boolean
   query?: string
   sessionId?: string
   title?: string
@@ -627,7 +628,7 @@ interface FindArgs {
 function registerFind(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_find',
-    description: 'Find sessions by name (title), session id, workspace, or directory — across ALL workspaces. Live agents are always current; persisted (offline) sessions come from the durable session store. A plain query matches session id / title / cwd as a case-insensitive substring. Offline titles are resolved lazily from the session log (bounded); bridge-registered titles (from session_bridge_create title) are matched as aliases and used as a fallback. Returns metadata + live/running state, ready to pass to create/send/resume/wait/read.',
+    description: 'Find sessions by name (title), session id, workspace, or directory — across ALL workspaces. By default the directory EXCLUDES sessions in the workspace registry global archive set (archived = hidden-only; their objects, logs and workspace positions are preserved); pass includeArchived:true to include them, each marked archived:true. Live agents are always current; persisted (offline) sessions come from the durable session store. A plain query matches session id / title / cwd as a case-insensitive substring. Offline titles are resolved lazily from the session log (bounded); bridge-registered titles (from session_bridge_create title) are matched as aliases and used as a fallback. Returns metadata + live/running/archived state; total/truncated count the current visibility view. Ready to pass to create/send/resume/wait/read.',
     parameters: {
       query: { type: 'string', description: 'Substring matched against session id, title, and cwd (case-insensitive).' },
       sessionId: { type: 'string', description: 'Only sessions whose id contains this substring.' },
@@ -635,6 +636,7 @@ function registerFind(env: BridgeEnv): void {
       workspaceId: { type: 'string', description: 'Only sessions in this workspace id.' },
       cwd: { type: 'string', description: 'Only sessions whose cwd contains this substring (path or basename).' },
       liveOnly: { type: 'boolean', description: 'When true, only live sessions are returned (default false).' },
+      includeArchived: { type: 'boolean', description: 'When true, also return sessions in the workspace registry global archive set (default false, i.e. archived sessions are excluded from the directory). Archived items carry archived:true. Use this for exact-id readback/forensics of an archived session; ordinary directory listings keep them hidden.' },
       limit: { type: 'number', description: 'Maximum items (default 10, max 50).' },
     },
     output: {
@@ -726,7 +728,18 @@ function registerFind(env: BridgeEnv): void {
           }
         }
       }
+      // [session-bridge-sender-patch 2026-11-16 -06:00] Archive = hidden-only; the
+      // workspace registry global set is authoritative. Read it fail-open (an
+      // unreadable getter must not blank the whole directory) and match by string
+      // id only — do not copy the GUI subagent/blank visibility rules here.
+      let archivedIds = new Set<string>()
+      try {
+        const ids = (env.ctx.workspaceRegistry as { archivedSessionIds?: readonly unknown[] } | undefined)?.archivedSessionIds
+        if (Array.isArray(ids)) archivedIds = new Set(ids.map(String))
+      } catch { /* archive set unavailable: keep the unfiltered view */ }
+      const includeArchived = args.includeArchived === true
       const filtered = items.filter((item) => {
+        if (!includeArchived && archivedIds.has(item.sessionId)) return false
         if (idFilter !== '' && !item.sessionId.toLowerCase().includes(idFilter)) return false
         if (titleFilter !== '') {
           const titles = ((item.title ?? '') + ' ' + (bridgeTitles.get(item.sessionId) ?? '')).toLowerCase()
@@ -751,6 +764,7 @@ function registerFind(env: BridgeEnv): void {
           ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
           ...(item.workspaceId === undefined ? {} : { workspaceId: item.workspaceId }),
           live: item.live,
+          archived: archivedIds.has(item.sessionId),
           ...(item.running === undefined ? {} : { running: item.running }),
           ...(item.parentSession === undefined ? {} : { parentSession: item.parentSession }),
           ...(item.origin === undefined ? {} : { origin: item.origin }),
@@ -1112,7 +1126,7 @@ function renderStatus(snapshot: BridgeStatusSnapshot, stalledMsThreshold: number
 function registerStatus(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_status',
-    description: 'Inspect a session\'s live progress for monitoring/scheduling. Returns running/idle, whether a turn is open, last turn number, time since the last event (for stall detection), pending queued work, and the latest text reply. It also surfaces the session\'s chain-of-thought: lastReasoning is the most recent finalized reasoning block, liveReasoning is the in-flight reasoning streamed for the current handled turn (reasoning-delta), and reasoningTail is a compact merged preview. reasoning=none drops all three to keep tokens small. When stalledMsThreshold is given, marks a RUNNING session as stalled once the time since the last event exceeds it (idle sessions are never flagged — a quiet finished session is not stuck). Pass sessionId of a live session (use session_bridge_find to locate; session_bridge_resume to bring an offline one online). Use this as the "observe" step of a monitor→decide→steer/cancel loop.',
+    description: 'Inspect a session\'s live progress for monitoring/scheduling. Returns running/idle, whether a turn is open, last turn number, time since the last event (for stall detection), pending queued work, and the latest text reply. It also surfaces the session\'s chain-of-thought: lastReasoning is the most recent finalized reasoning block, liveReasoning is the in-flight reasoning streamed for the current handled turn (reasoning-delta), and reasoningTail is a compact merged preview. reasoning=none drops all three to keep tokens small. When stalledMsThreshold is given, marks a RUNNING session as stalled once the time since the last event exceeds it (idle sessions are never flagged — a quiet finished session is not stuck). Pass sessionId of a live session (use session_bridge_find to locate; session_bridge_resume to bring an offline one online). The result carries an archived boolean: archived sessions can still be inspected read-only here (their objects and logs are preserved), but a coordinator must not report an archived: true session as an unattended idle session needing follow-up. Use this as the "observe" step of a monitor→decide→steer/cancel loop.',
     parameters: {
       sessionId: { type: 'string', required: true, description: 'Session id to inspect (must be live).' },
       stalledMsThreshold: { type: 'number', description: 'Mark a RUNNING session STALLED when time since the last event exceeds this many ms (default 60000); idle sessions are never marked.' },
@@ -1147,6 +1161,7 @@ function registerStatus(env: BridgeEnv): void {
       return asJson({
         sessionId: args.sessionId,
         stalledMsThreshold: threshold,
+        archived: (() => { try { const ids = (env.ctx.workspaceRegistry as { archivedSessionIds?: readonly unknown[] } | undefined)?.archivedSessionIds; return Array.isArray(ids) && ids.some(id => String(id) === args.sessionId) } catch { return false } })(),
         snapshot: {
           ...snapshot,
           recent: snapshot.recent.slice(-shown).map((row) => ({ ...row })),
