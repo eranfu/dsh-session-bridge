@@ -1,0 +1,1 @@
+export function findVisible(env:unknown,args:unknown,ops:{title(events:any):string|undefined;events(session:any):unknown;coldTitle(id:string):Promise<string|undefined>},limit:number,signal:AbortSignal|undefined,cut:unknown):Promise<{items:Record<string,unknown>[];total:number;truncated:boolean}>;

@@ -1,3 +1,4 @@
+import {findVisible} from './visible-find.js';
 import {findLive} from './live-find.js';
 import { findWorkspace } from './workspace-find.js';
 import { planBridgeTarget, enterBridgeWorkingDirectory, installBridgeWorkspaceGrants, bridgeTargetFields, bridgeTargetLines } from './workspace-target.js';
@@ -590,6 +591,7 @@ function registerFind(env: BridgeEnv): void {
       const limit = clampLimit(args.limit, 10, 50)
       if (typeof args.workspaceId === 'string' && args.workspaceId.trim() && args.includeArchived !== true) return asJson(await findWorkspace(env,args,{live:()=>liveAgents(env),events:sessionEvents,title:titleOf},limit,exec.signal));
       if (args.liveOnly === true && args.includeArchived !== true) return asJson(await findLive(env,args,{events:sessionEvents,title:titleOf,groups:()=>workspaceBySession(env.ctx),groupPath:cwd=>workspaceByPath(env.ctx,cwd)},limit,exec.signal));
+      if(args.includeArchived!==true){const p=(env.ctx.sessionPersistence as unknown as {captureOrdinaryDirectory?:()=>unknown});if(typeof p.captureOrdinaryDirectory==='function')return asJson(await findVisible(env,args,{title:titleOf,events:sessionEvents,coldTitle:async id=>titleOf((await inspectPersistedSession(env.ctx,id)).events)},limit,exec.signal,p.captureOrdinaryDirectory()));}
       const wsById = workspaceBySession(env.ctx)
       const items: BridgeFindItem[] = []
       for (const agent of liveAgents(env)) {
