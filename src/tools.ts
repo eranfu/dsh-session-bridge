@@ -1,3 +1,4 @@
+import { strictSendRequested, strictSend, strictSendFeedback } from './strict-send.js';
 import { focusedDescription } from './focused-policy.js';
 import { resumeNativeBridgeAgent, resumeLiveBridgeSession, selectionChangeText } from './session-lifecycle.js';
 import { agentMessageWithSender } from './sender-attribution.js';
@@ -216,6 +217,8 @@ function registerCreate(env: BridgeEnv): void {
 }
 
 interface SendArgs {
+  expectedSeq?: number
+  messageId?: string
   sessionId: string
   message: string
   mode?: 'queue' | 'steer'
@@ -240,8 +243,10 @@ async function unarchiveBeforeSend(env: BridgeEnv, sessionId: string): Promise<b
 function registerSend(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_send',
-    description: focusedDescription('Send a message to any session (by id) and let it start working. Prefer steer for cross-session communication; queue is only for deliberately scheduling a separate later turn. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the live target is archived, it is automatically unarchived before delivery; offline or persisted targets still require explicit session_bridge_resume. If the session is not currently live (offline/persisted), call session_bridge_resume first. Omitting mode defaults to steer: it schedules input at the next step boundary, without aborting the current model request or tool. Explicit mode=queue appends a later turn. The Host may downgrade steer to next-turn during cancellation convergence; deliveryTarget reports actual initial inbox placement, not recipient consumption. Do not resend automatically when waiting or placement is unknown. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.'),
+    description: focusedDescription('Send a message to any session (by id) and let it start working. Optional strict mode requires expectedSeq plus messageId; it never resumes/unarchives, refuses stale/busy/cancelled targets before dispatch, and reports native flush durability independently of admission. Strict mode accepts steer only and no reply wait. Unknown dispatched outcomes must be reconciled by exact messageId, never resent or sent through the default branch. The automatic-unarchive behavior below applies only when BOTH strict fields are absent. Prefer steer for cross-session communication; queue is only for deliberately scheduling a separate later turn. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the live target is archived, it is automatically unarchived before delivery; offline or persisted targets still require explicit session_bridge_resume. If the session is not currently live (offline/persisted), call session_bridge_resume first. Omitting mode defaults to steer: it schedules input at the next step boundary, without aborting the current model request or tool. Explicit mode=queue appends a later turn. The Host may downgrade steer to next-turn during cancellation convergence; deliveryTarget reports actual initial inbox placement, not recipient consumption. Do not resend automatically when waiting or placement is unknown. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.'),
     parameters: {
+      expectedSeq: { type: 'integer', description: 'Strict opt-in: exact last committed event seq (session.seq - 1; -1 for empty). Requires messageId. Only an unchanged live idle unarchived target with no pending input/open turn is admitted; never resumes or unarchives.' },
+      messageId: { type: 'string', description: 'Strict opt-in: caller-persisted unique message id, paired with expectedSeq. No whitespace/control characters. Only steer; waitForReply must be absent or false. A stable id is for exact reconciliation, never permission to resend with a new cursor.' },
       sessionId: { type: 'string', required: true, description: 'Target session id (from session_bridge_find / session_bridge_create).' },
       message: { type: 'string', required: true, description: 'Message text to send as a user turn.' },
       mode: { type: 'string', enum: ['steer', 'queue'], description: 'steer (default) schedules the next step boundary without aborting active work; queue explicitly schedules a later turn. Prefer steer for cross-session messages.' },
@@ -252,6 +257,7 @@ function registerSend(env: BridgeEnv): void {
       schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => {
         const v = value as Record<string, unknown>
+        if (v.strict === true) return [{ type: 'text' as const, text: strictSendFeedback(v).join('\n') }]
         const reply = v.reply as Record<string, unknown> | null | undefined
         const lines = ['sent to ' + String(v.sessionId), ...deliveryFeedbackLines(v)]
         if (v.unarchived === true) lines.push('target was archived; automatically unarchived')
@@ -266,6 +272,7 @@ function registerSend(env: BridgeEnv): void {
     async execute(args: SendArgs, exec) {
       if (typeof args.sessionId !== 'string' || args.sessionId.trim() === '') throw new Error('invalid sessionId: expected a non-empty string')
       if (typeof args.message !== 'string' || args.message.trim() === '') throw new Error('invalid message: expected a non-empty string')
+      if (strictSendRequested(args)) return asJson(await strictSend(env.ctx, exec.agent, args, exec.signal))
       const agent = liveAgent(env, args.sessionId)
       if (agent === undefined) {
         throw new Error('session ' + JSON.stringify(args.sessionId) + ' is not live — call session_bridge_resume first to bring it online (or session_bridge_find to locate it)')
