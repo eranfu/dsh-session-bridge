@@ -17,5 +17,10 @@ export interface BridgeNativeSelection {
   model: string;
   reasoningEffort?: string;
 }
+export type BridgeLiveSelectionChange =
+  | { before: BridgeNativeSelection; after: BridgeNativeSelection }
+  | { appliedDuringResume: true; before: BridgeNativeSelection; after: BridgeNativeSelection };
+export function resumeLiveBridgeSession(ctx: Context, sessionId: string, options?: BridgeModelOverrides): Promise<{ agent: LiveAgentLike; selection?: BridgeLiveSelectionChange }>;
+export function selectionChangeText(selection: unknown): string;
 export function resumeNativeBridgeAgent(ctx: Context, sessionId: string, options?: BridgeModelOverrides): Promise<LiveAgentLike>;
 export function createNativeBridgeAgent(ctx: Context, options: BridgeNativeCreateOptions): Promise<{ agent: LiveAgentLike; selection: BridgeNativeSelection }>;

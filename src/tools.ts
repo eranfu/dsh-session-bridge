@@ -1,4 +1,4 @@
-import { resumeNativeBridgeAgent } from './session-lifecycle.js';
+import { resumeNativeBridgeAgent, resumeLiveBridgeSession, selectionChangeText } from './session-lifecycle.js';
 import { agentMessageWithSender } from './sender-attribution.js';
 import { requestedModeOf, deliveryTargetOf, deliveryFeedbackLines } from './send-delivery.js';
 /**
@@ -303,7 +303,7 @@ interface ResumeArgs {
 function registerResume(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_resume',
-    description: 'Bring an existing persisted (offline) session back online so session_bridge_send / session_bridge_wait / session_bridge_read can operate on it. Resumes by session id; the session becomes live again (same as opening it). If already live this is a no-op. Provider/model default to the session previous config.',
+    description: 'Bring an existing persisted (offline) session back online so session_bridge_send / session_bridge_wait / session_bridge_read can operate on it. Resumes by session id; the session becomes live again (same as opening it). If already live without overrides this is a no-op. With provider/model/reasoningEffort overrides, an idle live session (no running work, no open turn) changes only its own selection inside the native maintenance boundary and returns read-back before/after; a running session or open turn is refused, never queued or retried. Overrides never save the global default. Provider/model default to the session previous config.',
     parameters: {
       sessionId: { type: 'string', required: true, description: 'Session id to resume (persisted log must exist).' },
       provider: { type: 'string', description: 'Optional provider override.' },
@@ -315,7 +315,7 @@ function registerResume(env: BridgeEnv): void {
       render: (_args, value) => {
         const v = value as Record<string, unknown>
         return [{ type: 'text' as const, text: (v.alreadyLive === true
-          ? 'session ' + String(v.sessionId) + ' is already live'
+          ? 'session ' + String(v.sessionId) + ' is already live' + selectionChangeText(v.selection)
           : 'resumed session ' + String(v.sessionId) + (typeof v.cwd === 'string' ? ' (cwd: ' + v.cwd + ')' : '')) }]
       },
     },
@@ -323,6 +323,7 @@ function registerResume(env: BridgeEnv): void {
       if (typeof args.sessionId !== 'string' || args.sessionId.trim() === '') throw new Error('invalid sessionId: expected a non-empty string')
       const existing = liveAgent(env, args.sessionId)
       if (existing !== undefined) {
+        const live = await resumeLiveBridgeSession(env.ctx, args.sessionId, args)
         env.registry.touch(args.sessionId)
         return asJson({
           sessionId: args.sessionId,
@@ -330,6 +331,7 @@ function registerResume(env: BridgeEnv): void {
           ...(existing.session.header.cwd === undefined ? {} : { cwd: existing.session.header.cwd }),
           title: titleOf(sessionEvents(existing.session)) ?? null,
           running: existing.status === 'running',
+          ...(live.selection === undefined ? {} : { selection: live.selection }),
         })
       }
       let headers: readonly { id: string; cwd?: string; createdAt: number }[] = []

@@ -70,8 +70,9 @@ function selectionOf(agent) {
   return { ...selected };
 }
 
-async function selectOverrides(ctx, native, agent, overrides) {
+async function selectOverrides(ctx, native, agent, overrides, signal, assertAdmission) {
   return native.agents.serializeImageAdmission(agent, async () => {
+    signal?.throwIfAborted();
     const previous = selectionOf(agent);
     const provider = overrides.provider ?? previous.provider;
     const model = overrides.model ?? previous.model;
@@ -88,8 +89,101 @@ async function selectOverrides(ctx, native, agent, overrides) {
     // Public selectModel also saves the deployment default. Explicit bridge
     // overrides belong ONLY to this session, so reuse its native validated intent
     // owner directly; never invoke saveSelection or install another listener.
+    signal?.throwIfAborted();
+    assertAdmission?.();
+    // Capture both ends inside the same admission callback: an earlier queued
+    // native selection can change the baseline, and a later one must not be
+    // mistaken for this operation's readback. Never claim a rejected/no-op write
+    // succeeded, and never retry or roll back over a concurrent selection.
+    const before = selectionOf(agent);
     modelOf(agent).select(selected);
+    const after = selectionOf(agent);
+    if (OVERRIDE_KEYS.some(key => after[key] !== selected[key])) {
+      throw new Error('session bridge selection readback mismatch after dispatch; outcome unconfirmed, do not retry automatically');
+    }
+    return { before, after };
   });
+}
+
+/**
+ * [session-bridge-sender-patch 2026-11-10 -06:00]
+ * A coordinator needed to switch an idle live session's model, but resume's
+ * live branch returned before selection and silently ignored all overrides.
+ * The DSH 0.2.2-rc.1 AgentLoop runMaintenance boundary rejects active work and
+ * latches wakes until it settles; serializeImageAdmission orders this with
+ * image-bearing prompt admission. Reuse selectOverrides so only this session's
+ * intent changes (never saveSelection/default). Busy or open turns are refused,
+ * not queued or retried. Offline tests use the archived Host methods; actual
+ * live adoption remains a separate maintenance-window step.
+ */
+async function overrideLiveIdleAgent(ctx, native, agent, overrides) {
+  requireMethod(agent, 'runMaintenance', 'agent');
+  requireMethod(ctx.agents, 'turnBoundaryOf', 'agents');
+  const refuse = reason => new Error(`session bridge live override refused for ${JSON.stringify(agent.id)}: ${reason}; existing selection unchanged, not queued or retried`);
+  if (agent.status !== 'idle') throw refuse(`session is ${String(agent.status)}`);
+  const boundary = ctx.agents.turnBoundaryOf(agent.session);
+  if (boundary?.openTurnStartSeq !== null) throw refuse('a turn is still open');
+  const assertAdmission = () => {
+    if (ctx.agents.get(agent.id) !== agent) throw refuse('session was replaced or detached before admission');
+    if (ctx.agents.turnBoundaryOf(agent.session)?.openTurnStartSeq !== null) throw refuse('a turn opened before admission');
+  };
+  let maintenance;
+  try {
+    maintenance = agent.runMaintenance(async signal => {
+      signal.throwIfAborted();
+      assertAdmission();
+      return selectOverrides(ctx, native, agent, overrides, signal, assertAdmission);
+    });
+  } catch (error) {
+    // Only the synchronous native admission rejection means "not applied".
+    // Errors after dispatch/readback must retain their own outcome uncertainty.
+    if (/already has active work/.test(String(error?.message))) throw refuse('session started work before admission');
+    throw error;
+  }
+  return maintenance;
+}
+
+function routeText(selection) {
+  return selection === undefined ? 'unknown' : `${selection.provider}/${selection.model}${selection.reasoningEffort === undefined ? '' : '/' + selection.reasoningEffort}`;
+}
+
+/** Render a live override result for the tool output. */
+export function selectionChangeText(selection) {
+  if (selection === null || typeof selection !== 'object') return '';
+  const valid = value => value !== null && typeof value === 'object'
+    && typeof value.provider === 'string' && typeof value.model === 'string'
+    && (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string');
+  if (!valid(selection.after) || (selection.appliedDuringResume !== true && !valid(selection.before))) return '';
+  if (selection.appliedDuringResume === true) return '; overrides applied by the in-flight resume: ' + routeText(selection.after);
+  return '; selection ' + routeText(selection.before) + ' -> ' + routeText(selection.after);
+}
+
+/**
+ * Resume entry for a session the tool observed live. Without overrides this
+ * keeps the exact live identity (no-op). With overrides it waits for a same
+ * in-flight restore, or changes only an idle live session and reports
+ * before/after read back from the native owner.
+ */
+export async function resumeLiveBridgeSession(ctx, sessionId, options = {}) {
+  const native = nativeOwner(ctx);
+  const overrides = overridesOf(options);
+  const pending = resumeFlights.get(native.identity)?.get(sessionId);
+  if (pending !== undefined || Object.keys(overrides).length === 0) {
+    const agent = await resumeNativeBridgeAgent(ctx, sessionId, options);
+    if (pending !== undefined && Object.keys(overrides).length > 0) {
+      if (pending.selection === undefined) throw new Error('in-flight resume has no confirmed override readback; do not retry automatically');
+      return { agent, selection: { appliedDuringResume: true, ...pending.selection } };
+    }
+    return { agent };
+  }
+  requireMethod(native.agents, 'liveAgent', 'sessionController.agents');
+  const found = native.agents.liveAgent(sessionId);
+  if (found === undefined) {
+    throw new Error(`session ${JSON.stringify(sessionId)} is no longer live; override not applied, call session_bridge_resume again to restore it with overrides`);
+  }
+  if ('error' in found) throw found.error;
+  const selection = await overrideLiveIdleAgent(ctx, native, found.agent, overrides);
+  return { agent: found.agent, selection };
 }
 
 /** Restore through the public ordinary-session resolver; never retry an uncertain result. */
@@ -105,8 +199,14 @@ export async function resumeNativeBridgeAgent(ctx, sessionId, options = {}) {
     return existing.promise;
   }
   const alreadyLive = ctx.agents.get(sessionId);
-  if (alreadyLive !== undefined) return alreadyLive;
+  if (alreadyLive !== undefined) {
+    if (Object.keys(overrides).length > 0) {
+      throw new Error('session became live before cold-resume admission; overrides not applied, do not retry automatically');
+    }
+    return alreadyLive;
+  }
 
+  const flight = { signature, promise: undefined, selection: undefined };
   const promise = (async () => {
     let dispose;
     let selectedBeforeStart = false;
@@ -119,7 +219,7 @@ export async function resumeNativeBridgeAgent(ctx, sessionId, options = {}) {
         dispose = ctx.on('agent/created', async ({ agent, signal }) => {
           if (agent.id !== sessionId) return;
           signal?.throwIfAborted();
-          await selectOverrides(ctx, native, agent, overrides);
+          flight.selection = await selectOverrides(ctx, native, agent, overrides, signal);
           signal?.throwIfAborted();
           selectedBeforeStart = true;
         });
@@ -134,7 +234,8 @@ export async function resumeNativeBridgeAgent(ctx, sessionId, options = {}) {
       await dispose?.();
     }
   })();
-  flights.set(sessionId, { signature, promise });
+  flight.promise = promise;
+  flights.set(sessionId, flight);
   try {
     return await promise;
   } finally {
