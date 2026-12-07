@@ -1,7 +1,8 @@
 node_modules
 .pnpm-store
-lib
 *.tsbuildinfo
 *.tgz
 .DS_Store
 .dsh-compat.tsconfig.json
+# The source map is a build artifact and is not in the package's files list.
+lib/*.map
