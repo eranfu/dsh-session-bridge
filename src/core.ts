@@ -188,14 +188,14 @@ function toolNamesOf(toolCalls: unknown): string[] {
   return names
 }
 
-/** 折叠会话事件日志为可读消息行（跳过非 user 来源与空消息）。 */
-export function foldMessages(events: readonly SessionEvent[]): BridgeMessageRow[] {
+/** 折叠可读消息：默认仅 human，bridge_read 可显式纳入 agent-message，不能用于提取用户授权。 */
+export function foldMessages(events: readonly SessionEvent[], includeAgentMessages = false): BridgeMessageRow[] {
   const list = asEventList(events)
   const rows: BridgeMessageRow[] = []
   for (const event of list) {
     if (event.type === 'user/message') {
       const source = (event.data as { source?: { kind?: string } }).source
-      if (source !== undefined && source.kind !== 'user') continue
+      if (source !== undefined && source.kind !== 'user' && !(includeAgentMessages && source.kind === 'agent-message')) continue
       const text = blockText(event.data.content)
       if (text === undefined) continue
       rows.push({ seq: event.seq, time: event.time, role: 'user', text, images: countImages(event.data.content) })
