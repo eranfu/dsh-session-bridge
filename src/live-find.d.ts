@@ -1,0 +1,1 @@
+export function findLive(env:unknown,args:unknown,ops:{events(session:any):unknown;title(events:any):string|undefined;groups():ReadonlyMap<string,string>;groupPath(cwd:string|undefined):string|undefined},limit:number,signal?:AbortSignal):Promise<{items:Record<string,unknown>[];total:number;truncated:boolean}>;
