@@ -1,3 +1,4 @@
+import { planBridgeTarget, enterBridgeWorkingDirectory, installBridgeWorkspaceGrants, bridgeTargetFields, bridgeTargetLines } from './workspace-target.js';
 import { agentMessageWithSender } from './sender-attribution.js';
 import { createNativeBridgeAgent } from './session-lifecycle.js';
 /**
@@ -56,6 +57,11 @@ export interface CreatedBridgeSession {
   sessionId: string
   cwd: string
   workspaceId?: string
+  /** Effective directory entered after creation (header stays the workspace root). */
+  workingDirectory?: string
+  workspaceTarget?: string
+  writableRoot?: string
+  workingDirectoryError?: string
   agent: LiveAgentLike
   /** 发送 prompt 之前的日志锚点；未发送 prompt 时为 undefined。 */
   baselineSeq?: number
@@ -75,7 +81,9 @@ export async function createBridgeSession(
   const firstInput = options.prompt?.trim()
     ? agentMessageWithSender(ctx, { id: caller?.session.id, session: caller?.session }, options.prompt.trim())
     : undefined
-  const targetCwd = await resolveTargetCwd(ctx, options.callerCwd ?? caller?.session.header.cwd, options)
+  // Group in the owning workspace even when the work happens elsewhere (workspace-target.js).
+  const workspacePlan = await planBridgeTarget(ctx, { workspaceId: options.workspaceId, cwd: options.cwd, caller: caller?.session })
+  const targetCwd = workspacePlan?.headerCwd ?? await resolveTargetCwd(ctx, options.callerCwd ?? caller?.session.header.cwd, options)
   const sessionId = `${options.idPrefix ?? 'sb-'}${randomUUID()}`
   const handle = await createNativeBridgeAgent(ctx, { ...options, sessionId, cwd: targetCwd })
   const { provider, model } = handle.selection
@@ -85,6 +93,8 @@ export async function createBridgeSession(
   // workspace，否则会话出现在 UI "未分组"（workspace sessionIds 只经
   // attach/bootstrap 两条路径记账）。
   const workspaceId = await attachSessionToWorkspace(ctx, sessionId as SessionId, targetCwd) ?? workspaceByPath(ctx, targetCwd)
+  // Enter the requested directory before any prompt can start a turn.
+  const entered = workspacePlan?.workingDirectory === undefined ? {} : await enterBridgeWorkingDirectory(ctx, agent, workspacePlan)
   registry.record({
     sessionId,
     ...(typeof options.title === 'string' && options.title.trim() !== '' ? { title: options.title.trim() } : {}),
@@ -109,6 +119,7 @@ export async function createBridgeSession(
     cwd: targetCwd,
     ...(workspaceId === undefined ? {} : { workspaceId }),
     agent,
+    ...bridgeTargetFields(entered),
     ...(baselineSeq === undefined ? {} : { baselineSeq }),
   }
 }

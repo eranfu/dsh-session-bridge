@@ -1,3 +1,4 @@
+import { planBridgeTarget, enterBridgeWorkingDirectory, installBridgeWorkspaceGrants, bridgeTargetFields, bridgeTargetLines } from './workspace-target.js';
 import { registerCoordinationTool } from './coordination-tool.js';
 import { renameBridgeSessionTitle } from './session-rename.js';
 import { focusedDescription } from './focused-policy.js';
@@ -149,12 +150,12 @@ function registerCreate(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_create',
     description: focusedDescription('Create a NEW main session (a top-level session that also appears in the DSH session list) and optionally send its first prompt. '
-      + 'The session runs in the target workspace: pass workspaceId or cwd to target another workspace (cross-workspace), otherwise the caller\'s current workspace is used. '
+      + 'Workspace group and working directory are resolved together. workspaceId plus cwd: the session belongs to that workspace and works in cwd (any directory, such as a task copy, git worktree or subdirectory of the project). cwd alone: it joins the registered workspace that owns cwd (the workspace root, a subdirectory of it, or a git linked worktree of its checkout), otherwise it stays ungrouped. workspaceId alone: it works in the workspace root. Such a session is created at the workspace root and enters cwd through the native working-directory service before its first prompt; the result reports workspaceId and workingDirectory, or workingDirectoryError (then do not create another session; use working_directory cd inside it). With neither, the caller\'s current workspace is used. '
       + 'Provider/model default to the current conversation; when a non-empty title is given, the real session title is set through the official session/rename service (session_bridge_rename), so each session is readable at a glance. '
       + 'Returns the new session id; with waitForReply=true it blocks until the first assistant reply completes and returns it.'),
     parameters: {
-      workspaceId: { type: 'string', description: 'Target workspace id (from session_bridge_find). Takes precedence over cwd.' },
-      cwd: { type: 'string', description: 'Target working directory for the new session (absolute path or any spelling).' },
+      workspaceId: { type: 'string', description: 'Workspace the new session belongs to (from session_bridge_find). Combine with cwd to work in another directory (task copy, worktree, subdirectory) while staying in this workspace group; alone, the session works in the workspace root.' },
+      cwd: { type: 'string', description: 'Working directory for the new session (fully qualified path). Without workspaceId it joins the registered workspace that owns it (root, subdirectory, or git linked worktree of that checkout); otherwise the session is ungrouped.' },
       title: { type: 'string', description: 'When non-empty, the new session REAL title is set to this value via the official session/rename service (also kept as the bridge-side find-by-name label). Empty or omitted title leaves the Host-generated title.' },
       prompt: { type: 'string', description: 'Optional first AI handoff for a concrete authorized assignment. Keep the original source and scope. Omit for a blank session.' },
       agentPreset: { type: 'string', description: 'Optional agent preset id for composition.' },
@@ -170,6 +171,7 @@ function registerCreate(env: BridgeEnv): void {
         const v = value as Record<string, unknown>
         const lines: string[] = [`created main session ${String(v.sessionId)}`]
         if (typeof v.cwd === 'string') lines.push(`cwd: ${v.cwd}`)
+        lines.push(...bridgeTargetLines(v))
         if (typeof v.title === 'string') lines.push(`title: ${v.title}`)
         const reply = v.reply as Record<string, unknown> | undefined
         if (typeof v.sinceSeq === 'number') lines.push(`sinceSeq: ${String(v.sinceSeq)} (pass to session_bridge_wait)`)
@@ -213,6 +215,7 @@ function registerCreate(env: BridgeEnv): void {
         sessionId: created.sessionId,
         cwd: created.cwd,
         ...(created.workspaceId === undefined ? {} : { workspaceId: created.workspaceId }),
+        ...bridgeTargetFields(created),
         ...(renameResult === undefined ? {} : { title: renameResult.title, titleSeq: renameResult.seq }),
         ...(reply === undefined && created.baselineSeq !== undefined ? { sinceSeq: created.baselineSeq } : {}),
         ...(reply === undefined ? {} : { reply }),

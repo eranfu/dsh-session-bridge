@@ -1,3 +1,4 @@
+import { planBridgeTarget, enterBridgeWorkingDirectory, installBridgeWorkspaceGrants, bridgeTargetFields, bridgeTargetLines } from './workspace-target.js';
 /**
  * dsh-session-bridge host half: 注册会话桥工具
  * (create / send / resume / wait / read / find / status / cancel / monitor_* )，
@@ -92,6 +93,8 @@ export function apply(ctx: Context, config?: unknown): void {
   // 没有 webServer 时静默跳过。
   registerBridgeRoutes(ctx, { favorites, settings })
   // 监控循环会把任务转移到新会话，需要 registry 做桥侧登记（与工具共用同一条创建路径）。
+  // Writable-root grants are runtime-only; restore them for resumed bridge sessions.
+  installBridgeWorkspaceGrants(ctx, registry)
   const monitor = new SessionMonitor(ctx, registry, undefined, policy)
   const env: BridgeEnv = { ctx, registry, monitor, policy, favorites, archive: archivePolicy }
   registerBridgeTools(env)
