@@ -1,4 +1,5 @@
 import { agentMessageWithSender } from './sender-attribution.js';
+import { requestedModeOf, deliveryTargetOf, deliveryFeedbackLines } from './send-delivery.js';
 /**
  * dsh-session-bridge 模型面向工具：create / send / resume / wait / read / find。
  * 全部经插件宿主 ctx 操作真实 DSH 会话（顶层主会话与任意其它会话）。
@@ -223,11 +224,11 @@ interface SendArgs {
 function registerSend(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_send',
-    description: 'Send a message to any session (by id) and let it start working. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the session is not currently live (offline/persisted), call session_bridge_resume first. mode=queue appends a normal turn; mode=steer injects a step that interrupts the running turn. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.',
+    description: 'Send a message to any session (by id) and let it start working. Prefer steer for cross-session communication; queue is only for deliberately scheduling a separate later turn. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the session is not currently live (offline/persisted), call session_bridge_resume first. Omitting mode defaults to steer: it schedules input at the next step boundary, without aborting the current model request or tool. Explicit mode=queue appends a later turn. The Host may downgrade steer to next-turn during cancellation convergence; deliveryTarget reports actual initial inbox placement, not recipient consumption. Do not resend automatically when waiting or placement is unknown. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.',
     parameters: {
       sessionId: { type: 'string', required: true, description: 'Target session id (from session_bridge_find / session_bridge_create).' },
       message: { type: 'string', required: true, description: 'Message text to send as a user turn.' },
-      mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue (default) appends a turn; steer interrupts the running turn.' },
+      mode: { type: 'string', enum: ['steer', 'queue'], description: 'steer (default) schedules the next step boundary without aborting active work; queue explicitly schedules a later turn. Prefer steer for cross-session messages.' },
       waitForReply: { type: 'boolean', description: 'When true, wait for the next assistant reply after sending (default false).' },
       timeoutMs: { type: 'number', description: 'Wait timeout in milliseconds (default 180000, max 3600000).' },
     },
@@ -236,7 +237,7 @@ function registerSend(env: BridgeEnv): void {
       render: (_args, value) => {
         const v = value as Record<string, unknown>
         const reply = v.reply as Record<string, unknown> | null | undefined
-        const lines = ['sent to ' + String(v.sessionId)]
+        const lines = ['sent to ' + String(v.sessionId), ...deliveryFeedbackLines(v)]
         if (typeof v.sinceSeq === 'number') lines.push('sinceSeq: ' + String(v.sinceSeq) + ' (pass to session_bridge_wait)')
         if (reply !== null && reply !== undefined) {
           lines.push('reply: ' + String((reply.message as Record<string, unknown> | null)?.text ?? '(no text)'))
@@ -253,10 +254,12 @@ function registerSend(env: BridgeEnv): void {
         throw new Error('session ' + JSON.stringify(args.sessionId) + ' is not live — call session_bridge_resume first to bring it online (or session_bridge_find to locate it)')
       }
 
+      const requestedMode = requestedModeOf(args.mode)
       const message = agentMessageWithSender(env.ctx, exec.agent, args.message.trim())
       const baseline = maxSeq(sessionEvents(agent.session))
-      if (args.mode === 'steer') agent.steer(message)
+      if (requestedMode === 'steer') agent.steer(message)
       else agent.followup(message)
+      const deliveryTarget = deliveryTargetOf(() => sessionEvents(agent.session), message.id, baseline)
       const headerCwd = agent.session.header.cwd
       // 幂等补齐记账：bridge 早期直接 agents.create 未 attach，这里兜底
       // 让存量会话也能归位到其 cwd 所属的 workspace（而非 UI "未分组"）。
@@ -268,7 +271,7 @@ function registerSend(env: BridgeEnv): void {
       const reply = await maybeWait(env, agent.session, baseline, args, exec.signal)
       // 未同步等待时把发送前的锚点交还给调用方：之后无论隔多久，用该 sinceSeq 调
       // session_bridge_wait 都能稳定取回"本次发送之后的回复"（不受调用方延迟影响）。
-      return asJson({ accepted: true, sessionId: args.sessionId, messageId: message.id, ...(reply === undefined ? { sinceSeq: baseline } : { reply }) })
+      return asJson({ accepted: true, sessionId: args.sessionId, messageId: message.id, requestedMode, deliveryTarget, ...(reply === undefined ? { sinceSeq: baseline } : { reply }) })
     },
   }))
 }
