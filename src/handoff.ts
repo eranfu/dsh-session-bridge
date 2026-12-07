@@ -1,3 +1,4 @@
+import { focusedTaskPrompt } from './focused-policy.js';
 /**
  * 交接（handoff）：把一个被中断会话的任务上下文，渲染成注入新会话的首条提示。
  *
@@ -189,11 +190,11 @@ export function buildHandoffPrompt(input: HandoffPromptInput): string {
   }
 
   const template = input.template !== undefined && input.template.trim() !== '' ? input.template : DEFAULT_HANDOFF_TEMPLATE
-  return template
+  return focusedTaskPrompt(template
     .replaceAll('{{sessionId}}', input.sessionId)
     .replaceAll('{{cwd}}', input.cwd)
     .replaceAll('{{reason}}', input.reason)
     .replaceAll('{{task}}', input.context.task ?? '(未能从原会话日志中解析出任务指令)')
     .replaceAll('{{evidence}}', renderEvidence(input.context))
-    .replaceAll('{{descendants}}', blocks.join('\n\n'))
+    .replaceAll('{{descendants}}', blocks.join('\n\n')))
 }

@@ -1,3 +1,4 @@
+import { focusedMonitorPrompt } from './focused-policy.js';
 /**
  * dsh-session-bridge monitor: 线程内的后台守护循环。
  * 对一个"主任务会话"按配置间隔轮询其进度（复用 statusSnapshot/规则判定），
@@ -437,7 +438,7 @@ export class SessionMonitor {
           return
         }
         if (offtrack === 'stuck') {
-          const steer = entry.config.onStallSteer ?? '较长一段时间没有实质进展，请简明汇报当前进度并继续推进任务。'
+          const steer = entry.config.onStallSteer ?? '请核对本任务当前责任、依赖和已知工具状态，仅在已有授权内继续可安全推进的下一步；不要为一般进度或礼貌回执唤醒其他会话，结果未知的工具不要重放。'
           sendLiveMessage(this.ctx, sessionId, steer, 'steer')
           entry.lastAction = 'steer'
           entry.lastNote = 'LLM 判定卡住，已 steer 催办'
@@ -452,7 +453,7 @@ export class SessionMonitor {
         return
       }
       // 4) 纯规则：卡住 → steer 催办。
-      const steer = entry.config.onStallSteer ?? '较长一段时间没有实质进展，请简明汇报当前进度并继续推进任务。'
+      const steer = entry.config.onStallSteer ?? '请核对本任务当前责任、依赖和已知工具状态，仅在已有授权内继续可安全推进的下一步；不要为一般进度或礼貌回执唤醒其他会话，结果未知的工具不要重放。'
       sendLiveMessage(this.ctx, sessionId, steer, 'steer')
       entry.lastAction = 'steer'
       entry.lastNote = '卡住 ' + entry.stuckCount + ' 次，已 steer 催办'
@@ -850,7 +851,7 @@ export class SessionMonitor {
       const stream = ctx.llm.stream({
         provider,
         model,
-        system: '你是任务监控 agent。给定一个主任务会话的最新消息流，判定它当前处于哪种状态，只输出一个词：stuck（很久无实质进展）/ offtrack（明显偏离原始目标）/ steady（正常推进）。',
+        system: focusedMonitorPrompt('你是任务监控 agent。给定一个主任务会话的最新消息流，判定它当前处于哪种状态，只输出一个词：stuck（很久无实质进展）/ offtrack（明显偏离原始目标）/ steady（正常推进）。', entry.config.sessionId),
         messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: recentText }] })],
         temperature: 0,
         reasoningEffort: ReasoningEffortId('off'),
