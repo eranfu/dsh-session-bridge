@@ -625,6 +625,24 @@ function registerFind(env: BridgeEnv): void {
           console.warn('[dsh-session-bridge] offline listing failed:', error instanceof Error ? error.message : String(error))
         }
       }
+      // Offline titles come from the Host title projection (one list call), not
+      // from decompressing whole session logs (find-title-patch.mjs).
+      try {
+        const controller = (env.ctx as any).get?.('sessionController')
+        if (typeof controller?.list === 'function') {
+          const listed = await controller.list({}, AbortSignal.timeout(5000))
+          const projected = new Map<string, string>()
+          for (const row of Array.isArray(listed?.items) ? listed.items : []) {
+            const values = row?.projections?.values ?? {}
+            const value = values.title ?? values.sessionTitle
+            const raw = typeof value === 'string' ? value : typeof value?.title === 'string' ? value.title : undefined
+            // A blank projection must not suppress the log fallback or show as an empty title.
+            const title = typeof raw === 'string' ? raw.trim() : ''
+            if (typeof row?.sessionId === 'string' && title !== '') projected.set(row.sessionId, title)
+          }
+          for (const item of items) if (!item.live && item.title === undefined && projected.has(item.sessionId)) item.title = projected.get(item.sessionId)
+        }
+      } catch { /* keep the bounded log fallback below */ }
       let registryRecords: Array<{ sessionId: string; title?: string }> = []
       try { registryRecords = await env.registry.all() } catch { registryRecords = [] }
       const bridgeTitles = new Map<string, string>()
@@ -643,8 +661,9 @@ function registerFind(env: BridgeEnv): void {
       const needsOfflineTitle = titleFilter !== '' || (query !== '' && items.some((item) => !item.live))
       if (needsOfflineTitle) {
         let inspected = 0
+        const lazyStartedAt = Date.now()
         for (const item of items) {
-          if (inspected >= 30) break
+          if (inspected >= 30 || Date.now() - lazyStartedAt > 10000) break
           if (item.live || item.title !== undefined) continue
           try {
             const inspection = await inspectPersistedSession(env.ctx, item.sessionId)
