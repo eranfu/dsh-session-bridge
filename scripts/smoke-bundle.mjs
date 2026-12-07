@@ -83,7 +83,7 @@ const expected = [
   'session_bridge_segments', 'session_bridge_read', 'session_bridge_find', 'session_bridge_status',
   'session_bridge_cancel', 'session_bridge_monitor_start', 'session_bridge_monitor_stop',
   'session_bridge_monitor_list', 'session_bridge_archive', 'session_bridge_unarchive',
-  'session_bridge_archived', 'session_bridge_favorite',
+  'session_bridge_archived', 'session_bridge_favorite', 'session_bridge_rename',
 ]
 assert.deepEqual([...tools.keys()].sort(), [...expected].sort(), 'registered tool set')
 

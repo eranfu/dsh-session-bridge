@@ -97,7 +97,12 @@ function harness(options = {}) {
   const live = new Map([[caller.id, caller]])
   const ctx = {
     tools: { register: (tool) => { registered.set(tool.name, tool) } },
-    get: (name) => (name === 'sessionController' && options.native !== false ? native.controller : undefined),
+    get: (name) => {
+      if (name !== 'sessionController') return undefined;
+      if (options.native === false) return undefined;
+      // create({ title }) also reaches the official rename service.
+      return { ...native.controller, rename: options.rename ?? (async (request) => ({ title: request.title, seq: 11 })) };
+    },
     llm: native.llm,
     agents: {
       get: (id) => live.get(id),
@@ -281,6 +286,28 @@ await test('create: waitForReply without a prompt neither waits nor returns an a
   assert.equal(created.sinceSeq, undefined)
 })
 
+
+await test('create: a non-empty title is written through the official rename service', async () => {
+  const renamed = []
+  const h = harness({ rename: async (request) => { renamed.push(request); return { title: request.title, seq: 11 } } })
+  const created = await h.run({ cwd: 'D:/target', title: 'Readable title' })
+  assert.deepEqual(renamed, [{ sessionId: created.sessionId, title: 'Readable title' }])
+  assert.equal(created.title, 'Readable title', 'the confirmed title is reported back')
+  assert.equal(created.titleSeq, 11)
+})
+
+await test('create: an omitted or blank title never calls the rename service', async () => {
+  const renamed = []
+  const h = harness({ rename: async (request) => { renamed.push(request); return { title: request.title, seq: 1 } } })
+  await h.run({ cwd: 'D:/target' })
+  await h.run({ cwd: 'D:/target', title: '   ' })
+  assert.deepEqual(renamed, [], 'the Host title is left alone')
+})
+
+await test('create: a rename failure surfaces instead of a silently different UI title', async () => {
+  const h = harness({ rename: async () => { throw new Error('rename service unavailable') } })
+  await assert.rejects(() => h.run({ cwd: 'D:/target', title: 'Readable' }), /rename service unavailable/)
+})
 console.log('')
 console.log(String(passed) + ' passed, ' + String(failed) + ' failed')
 if (failed > 0) process.exit(1)

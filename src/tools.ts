@@ -1,3 +1,4 @@
+import { renameBridgeSessionTitle } from './session-rename.js';
 import { strictSendRequested, strictSend, strictSendFeedback } from './strict-send.js';
 import { focusedDescription } from './focused-policy.js';
 import { resumeNativeBridgeAgent, resumeLiveBridgeSession, selectionChangeText } from './session-lifecycle.js';
@@ -151,12 +152,12 @@ function registerCreate(env: BridgeEnv): void {
     name: 'session_bridge_create',
     description: focusedDescription('Create a NEW main session (a top-level session that also appears in the DSH session list) and optionally send its first prompt. '
       + 'The session runs in the target workspace: pass workspaceId or cwd to target another workspace (cross-workspace), otherwise the caller\'s current workspace is used. '
-      + 'Provider/model default to the current conversation; titles are only a bridge-side label (the real session title is generated automatically). '
+      + 'Provider/model default to the current conversation; when a non-empty title is given, the real session title is set through the official session/rename service (session_bridge_rename), so each session is readable at a glance. '
       + 'Returns the new session id; with waitForReply=true it blocks until the first assistant reply completes and returns it.'),
     parameters: {
       workspaceId: { type: 'string', description: 'Target workspace id (from session_bridge_find). Takes precedence over cwd.' },
       cwd: { type: 'string', description: 'Target working directory for the new session (absolute path or any spelling).' },
-      title: { type: 'string', description: 'Optional bridge-side label remembered for find-by-name; does not rename the real session.' },
+      title: { type: 'string', description: 'When non-empty, the new session REAL title is set to this value via the official session/rename service (also kept as the bridge-side find-by-name label). Empty or omitted title leaves the Host-generated title.' },
       prompt: { type: 'string', description: 'Optional first prompt sent right after creation.' },
       agentPreset: { type: 'string', description: 'Optional agent preset id for composition.' },
       provider: { type: 'string', description: 'LLM provider override (default: inherit from the current conversation).' },
@@ -198,6 +199,12 @@ function registerCreate(env: BridgeEnv): void {
         ...(typeof args.reasoningEffort === 'string' ? { reasoningEffort: args.reasoningEffort } : {}),
       })
 
+      // [session-bridge-sender-patch 2026-11-18 +08:00] A non-empty title must reach
+      // the official session/rename service, not stay a registry alias; failures propagate.
+      let renameResult: { title: string; seq: number } | undefined
+      if (typeof args.title === 'string' && args.title.trim() !== '') {
+        renameResult = await renameBridgeSessionTitle(env.ctx, created.sessionId, args.title)
+      }
       let reply: ReturnType<typeof renderWait> | undefined
       // 只有真的发了 prompt 才有锚点（baselineSeq）可等；未发 prompt 时 waitForReply 无意义。
       if (args.waitForReply === true && created.baselineSeq !== undefined) {
@@ -208,7 +215,7 @@ function registerCreate(env: BridgeEnv): void {
         sessionId: created.sessionId,
         cwd: created.cwd,
         ...(created.workspaceId === undefined ? {} : { workspaceId: created.workspaceId }),
-        ...(typeof args.title === 'string' && args.title.trim() !== '' ? { title: args.title.trim() } : {}),
+        ...(renameResult === undefined ? {} : { title: renameResult.title, titleSeq: renameResult.seq }),
         ...(reply === undefined && created.baselineSeq !== undefined ? { sinceSeq: created.baselineSeq } : {}),
         ...(reply === undefined ? {} : { reply }),
       })
@@ -871,8 +878,35 @@ function registerFavorite(env: BridgeEnv): void {
   }))
 }
 
+interface RenameArgs {
+  sessionId: string
+  title: string
+}
+
+function registerRename(env: BridgeEnv): void {
+  env.ctx.tools.register(defineTool({
+    name: 'session_bridge_rename',
+    description: 'Rename one session through the official Host session/rename service. Writes the authoritative session/title event (last-wins) so the REAL UI title changes, not just a bridge-side alias. Returns the confirmed { title, seq }. Requires sessionId and a non-empty title; failures are reported, never silently swallowed.',
+    parameters: {
+      sessionId: { type: 'string', required: true, description: 'Exact session id (from session_bridge_find / session_bridge_create).' },
+      title: { type: 'string', required: true, description: 'New real session title. Whitespace is trimmed; an empty title is rejected.' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => {
+        const v = value as Record<string, unknown>
+        return [{ type: 'text' as const, text: 'renamed session ' + String(v.sessionId) + ' to ' + JSON.stringify(v.title) + ' at seq ' + String(v.seq) }]
+      },
+    },
+    async execute(args: RenameArgs) {
+      return asJson(await renameBridgeSessionTitle(env.ctx, args.sessionId, args.title))
+    },
+  }))
+}
+
 export function registerBridgeTools(env: BridgeEnv): void {
   registerCreate(env)
+  registerRename(env)
   registerSend(env)
   registerResume(env)
   registerWait(env)

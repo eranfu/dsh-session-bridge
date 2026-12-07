@@ -95,7 +95,7 @@ await test('registerBridgeTools registers the archived tool', () => {
   assert.ok(tools.has('session_bridge_unarchive'))
   // 0.9.0 起新增 session_bridge_favorite（收藏，与置顶无关）。
   assert.ok(tools.has('session_bridge_favorite'))
-  assert.equal(tools.size, 16)
+  assert.equal(tools.size, 17)
 })
 
 /**
