@@ -249,7 +249,7 @@ export function createCoordination(ctx, table) {
       if (!ordinaryHandoff && !source) return noSend('native_work_input_required');
       const workKey = args.workKey.trim();
       const id = idFor([action, caller.id, args.sessionId, workKey]);
-      // Preserve an already-recorded legacy Router delivery across adoption.
+      // Preserve an already-recorded delivery from an earlier coordination kind, so\n      // a handoff and its continuation are one record rather than two sends.
       const otherAction = ordinaryHandoff ? 'continuation' : action === 'continuation' ? 'handoff' : null;
       const old = table.get(id) ?? (otherAction && args.messageId === workKey
         ? table.get(idFor([otherAction, caller.id, args.sessionId, workKey])) : undefined);

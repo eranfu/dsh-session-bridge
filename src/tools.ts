@@ -53,9 +53,9 @@ export interface BridgeEnv {
   monitor: SessionMonitor
   /** 插件级循环策略（总开关 + 全局默认值）：渲染与默认值都读它。 */
   policy: LoopPolicy
-  /** 收藏集合：会话菜单/行 ★ 与 session_bridge_favorite 共用的唯一真源。 */
+  /** Favourite set: the single source of truth behind session_bridge_favorite. */
   favorites: FavoritesStore
-  /** 自动归档策略：收藏功能跟着它走（关闭时收藏 UI 与本工具一起下线）。 */
+  /** Auto-archive policy: favourites follow it, and the tool refuses when it is off. */
   archive: ArchivePolicy
 }
 
