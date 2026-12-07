@@ -222,10 +222,24 @@ interface SendArgs {
   timeoutMs?: number
 }
 
+async function unarchiveBeforeSend(env: BridgeEnv, sessionId: string): Promise<boolean> {
+  /**
+   * [session-bridge-sender-patch 2026-11-04 -06:00] The rc.5 archived-session
+   * gate rejects a model step after send has already inserted its message.
+   * The workspace archive set is the authoritative evidence, so unarchive first
+   * and only then dispatch; offline targets still require explicit resume.
+   */
+  const registry = env.ctx.workspaceRegistry as unknown as { archivedSessionIds?: readonly unknown[]; unarchiveSession?: (id: SessionId) => Promise<void> } | undefined
+  if (registry === undefined || !Array.isArray(registry.archivedSessionIds) || !registry.archivedSessionIds.some(id => String(id) === sessionId)) return false
+  if (typeof registry.unarchiveSession !== 'function') throw new Error('cannot send to archived session ' + JSON.stringify(sessionId) + ': host unarchive capability is unavailable')
+  await registry.unarchiveSession(sessionId as SessionId)
+  return true
+}
+
 function registerSend(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_send',
-    description: 'Send a message to any session (by id) and let it start working. Prefer steer for cross-session communication; queue is only for deliberately scheduling a separate later turn. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the session is not currently live (offline/persisted), call session_bridge_resume first. Omitting mode defaults to steer: it schedules input at the next step boundary, without aborting the current model request or tool. Explicit mode=queue appends a later turn. The Host may downgrade steer to next-turn during cancellation convergence; deliveryTarget reports actual initial inbox placement, not recipient consumption. Do not resend automatically when waiting or placement is unknown. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.',
+    description: 'Send a message to any session (by id) and let it start working. Prefer steer for cross-session communication; queue is only for deliberately scheduling a separate later turn. The actual sender session name and ID are attached automatically; this is a peer AI message, not a direct human instruction. If the live target is archived, it is automatically unarchived before delivery; offline or persisted targets still require explicit session_bridge_resume. If the session is not currently live (offline/persisted), call session_bridge_resume first. Omitting mode defaults to steer: it schedules input at the next step boundary, without aborting the current model request or tool. Explicit mode=queue appends a later turn. The Host may downgrade steer to next-turn during cancellation convergence; deliveryTarget reports actual initial inbox placement, not recipient consumption. Do not resend automatically when waiting or placement is unknown. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.',
     parameters: {
       sessionId: { type: 'string', required: true, description: 'Target session id (from session_bridge_find / session_bridge_create).' },
       message: { type: 'string', required: true, description: 'Message text to send as a user turn.' },
@@ -239,6 +253,7 @@ function registerSend(env: BridgeEnv): void {
         const v = value as Record<string, unknown>
         const reply = v.reply as Record<string, unknown> | null | undefined
         const lines = ['sent to ' + String(v.sessionId), ...deliveryFeedbackLines(v)]
+        if (v.unarchived === true) lines.push('target was archived; automatically unarchived')
         if (typeof v.sinceSeq === 'number') lines.push('sinceSeq: ' + String(v.sinceSeq) + ' (pass to session_bridge_wait)')
         if (reply !== null && reply !== undefined) {
           lines.push('reply: ' + String((reply.message as Record<string, unknown> | null)?.text ?? '(no text)'))
@@ -257,6 +272,7 @@ function registerSend(env: BridgeEnv): void {
 
       const requestedMode = requestedModeOf(args.mode)
       const message = agentMessageWithSender(env.ctx, exec.agent, args.message.trim())
+      const unarchived = await unarchiveBeforeSend(env, args.sessionId)
       const baseline = maxSeq(sessionEvents(agent.session))
       if (requestedMode === 'steer') agent.steer(message)
       else agent.followup(message)
@@ -272,7 +288,7 @@ function registerSend(env: BridgeEnv): void {
       const reply = await maybeWait(env, agent.session, baseline, args, exec.signal)
       // 未同步等待时把发送前的锚点交还给调用方：之后无论隔多久，用该 sinceSeq 调
       // session_bridge_wait 都能稳定取回"本次发送之后的回复"（不受调用方延迟影响）。
-      return asJson({ accepted: true, sessionId: args.sessionId, messageId: message.id, requestedMode, deliveryTarget, ...(reply === undefined ? { sinceSeq: baseline } : { reply }) })
+      return asJson({ accepted: true, sessionId: args.sessionId, messageId: message.id, requestedMode, deliveryTarget, ...(unarchived ? { unarchived: true } : {}), ...(reply === undefined ? { sinceSeq: baseline } : { reply }) })
     },
   }))
 }
