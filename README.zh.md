@@ -202,32 +202,26 @@
 
 ### 收藏（★，不置顶）
 
-- **入口**：侧边栏工作区里的会话行 → `…` 菜单 → **收藏 / 取消收藏**（与内置的置顶 / 重命名 /
-  分叉 / 归档走同一个菜单服务渲染，图标、行高、键盘导航完全一致；位置在「归档」之前）。
-  结果显示在行尾：被收藏的会话在时间标签之后、置顶图钉之前出现 **★**。
+- **入口**：`session_bridge_favorite` 工具。本包只带 host 半边，因此没有侧边栏菜单项和行尾 ★：
+  需要界面入口时由使用方自己的人机界面调用同一工具。
 - **语义**：收藏是插件自维护的标记，存放在 `~/.dsh/session-bridge-favorites.json`，**不是 DSH 的置顶（pin）**：
   不调用 `pinSession`，不改变分组顺序，也不阻止你手动归档。它只做两件事——显示 ★、让自动归档跳过该会话。
-- **多端一致**：浏览器半与 host 通过同源路由 `GET/POST /session-bridge/favorites` 读写同一个集合，
-  与工具 `session_bridge_favorite` 完全等价（UI 与工具走同一条写入路径）。
-- **自动归档关闭时整套收藏 UI 消失**：菜单项、行尾 ★、设置页收藏区都不渲染，`session_bridge_favorite`
-  也会明确拒绝（开启后原样恢复）。收藏的唯一作用是"跳过自动归档"，没有自动归档时它不产生任何效果。
+- **同源路由**：`GET/POST /session-bridge/favorites` 是这个集合的 HTTP 面，与工具
+  `session_bridge_favorite` 走同一条写入路径。本包只带 host 半边，不提供浏览器端界面。
+- **自动归档关闭时收藏不产生效果**：`session_bridge_favorite` 会明确拒绝（开启后原样恢复）。
+  收藏的唯一作用是"跳过自动归档"，没有自动归档时它不做任何事。
 - **无 Web 组合**（headless / CLI）：路由不挂载，收藏仍可由工具维护，自动归档照常读取。
 
-### 设置页（设置 → 会话归档）
+### 设置入口
 
-设置面板左侧导航多一页 **会话归档**（图标为星形 + 归档线），页内提供：
+本包不提供设置页（那是浏览器半，已随 host-only 化移除），配置改由两个 host 入口：
 
-| 控件 | 写入字段 | 说明 |
-|---|---|---|
-| 自动归档开关 | `autoArchive` | 默认关闭 |
-| 超过多少天未活动 | `autoArchiveDays` | 1–3650，默认 7 |
-| 永不自动归档的会话 id | `autoArchiveExclude` | 逗号 / 空白分隔 |
-| 思维链循环自动中断 | `loopGuard` | 与 `/cot-loop`、插件设置表单同一个开关 |
-| 收藏列表 | —— | 列出当前收藏，可逐个取消 |
+- `/cot-loop` 斜杠命令（含 `status`）；
+- 插件设置表单 —— `Config` 里的 volatile 字段由 `dsh-settings` 自己渲染。
 
-页面经 `GET/POST /session-bridge/settings` 读写，host 侧仍走与 `/cot-loop` 相同的 `configEditor`
-写回路径，所以三处（斜杠命令、插件表单、这一页）改的是**同一份配置**，volatile 字段改完下一轮即生效。
-没有 `configEditor` 的部署会显示"设置为只读"，保存按钮明确报错而不是假装成功。
+两者都走同一条 `configEditor` 写回路径，改的是**同一份配置**，volatile 字段改完下一轮即生效。
+`GET/POST /session-bridge/settings` 仍由 host 挂载，供脚本或其他界面读写同一份配置；
+没有 `configEditor` 的部署返回只读，写入明确报错而不是假装成功。
 
 ### 自动归档
 
@@ -268,7 +262,7 @@ pnpm build
 npm run check:compat
 
 # peer 下限守卫、wait/卡住判定、循环判定与交接、守护循环端到端、archived handler、
-# 自动归档候选/阈值/调度、收藏存储与路由、Client bundle 形状、V3→V4 迁移
+# 自动归档候选/阈值/调度、收藏存储与路由、V3→V4 迁移
 npm test
 
 # 或经注入器工具链
@@ -427,8 +421,6 @@ src/
   favorites.ts  收藏集合（~/.dsh/session-bridge-favorites.json，串行落盘）
   auto-archive.ts  自动归档（候选过滤 / mtime 阈值 / 每小时调度）
   routes.ts   收藏的同源 HTTP 面（GET/POST /session-bridge/favorites）
-client/
-  index.js    浏览器半：会话菜单收藏项 + 行尾 ★（module-loader bundle）
 scripts/
   build.sh    类型检查 + 链接 DSH checkout 类型
   test-bridge-core.mjs  wait/卡住判定回归测试（npm test）
@@ -439,9 +431,8 @@ scripts/
   test-auto-archive.mjs  自动归档回归：七个排除条件 / 阈值边界 / mtime 回退 / 调度（npm test）
   test-favorites.mjs  收藏存储 + 同源路由回归（认证、媒体类型、body 上限）（npm test）
   test-settings-route.mjs  设置路由回归：四个字段的校验 / 钳制 / 部分更新 / 写回失败（npm test）
-  test-client-bundle.mjs  Client bundle 形状回归：菜单贡献 / 图标 key / ★ / 设置页 / 无菜单服务降级（npm test）
   check-dsh-compat.mjs  对已安装 DSH 做 src/ 类型检查 + 校验产物来源（npm run check:compat）
-  smoke-bundle.mjs  挂载产物并断言 16 工具 / 收藏与设置路由 / 每小时调度（npm run smoke）
+  smoke-bundle.mjs  挂载产物并断言 17 工具 / 收藏与设置路由 / 每小时调度（npm run smoke）
 ```
 
 ## 生命周期与卸载

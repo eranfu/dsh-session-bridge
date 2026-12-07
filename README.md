@@ -240,9 +240,9 @@ no `configEditor` service (or the write fails) the command degrades to an **in-p
 says "this run only" — it never pretends the value was persisted.
 
 **2. The settings toggle** — Settings → Plugins → `dsh-session-bridge`: the form is rendered
-automatically from the volatile fields of `Config` (`dsh-settings` only renders volatile fields as
-controls, so this half needs no client code at all), and `loopGuard` is the master switch. Saving it
-writes the profile patch and applies immediately as well.
+automatically from the volatile fields of `Config` (`dsh-settings` renders those fields itself, so this
+package ships no client code at all), and `loopGuard` is the master switch. Saving it writes the profile
+patch and applies immediately as well.
 
 A single watchdog can still opt out on its own:
 `session_bridge_monitor_start({ sessionId: '...', loopGuard: false })`.
@@ -273,9 +273,9 @@ A single watchdog can still opt out on its own:
 - **Semantics**: a favorite is this plugin's own marker, stored in `~/.dsh/session-bridge-favorites.json`.
   It is **not** DSH pinning — it never calls `pinSession`, never reorders sessions, and never blocks a
   manual archive. It only does two things: render ★, and exempt the session from auto-archive.
-- **One source of truth**: the browser half and the host share
-  `GET/POST /session-bridge/favorites` (same-origin), and the `session_bridge_favorite` tool writes the
-  same store — the UI action and the tool are the same operation.
+- **One source of truth**: `GET/POST /session-bridge/favorites` is the same-origin face of the
+  store, and the `session_bridge_favorite` tool writes the same store — the route and the tool are the
+  same operation.
 - **With auto-archive off the whole favorites UI disappears** (menu item, row ★, settings block) and
   `session_bridge_favorite` refuses explicitly — the favorite set itself is kept and comes back as soon
   as auto-archive is on again.
@@ -340,7 +340,7 @@ pnpm build
 npm run check:compat
 
 # regression tests: peer floor, wait/stall core, loop detection + handoff, watchdog loop,
-# archived handler, auto-archive, favorites + route, client bundle, V3→V4
+# archived handler, auto-archive, favorites + route, V3→V4
 npm test
 
 # via the injector toolchain
@@ -517,8 +517,6 @@ src/
   favorites.ts  the favorite set (~/.dsh/session-bridge-favorites.json, serialized writes)
   auto-archive.ts  auto-archive (candidate filter / mtime threshold / hourly schedule)
   routes.ts   the favorites' same-origin HTTP face (GET/POST /session-bridge/favorites)
-client/
-  index.js    browser half: session-menu favorite action + row ★ (module-loader bundle)
 scripts/
   build.sh    compatibility wrapper for npm run build
   test-bridge-core.mjs  wait/stall regression tests (npm test)
@@ -529,9 +527,8 @@ scripts/
   test-auto-archive.mjs  auto-archive regression tests (seven exclusions, threshold edges, mtime fallback, schedule)
   test-favorites.mjs  favorite-store + same-origin route tests (auth, media type, body cap)
   test-settings-route.mjs  settings route tests (validation, clamping, partial update, refused write)
-  test-client-bundle.mjs  client-bundle shape tests (menu contribution, icon keys, ★, settings page, no-menu fallback)
   check-dsh-compat.mjs  type-check src/ against installed DSH + verify bundle provenance (npm run check:compat)
-  smoke-bundle.mjs  mount the built lib/index.js and assert 16 tools, the favorites/settings routes and the hourly schedule
+  smoke-bundle.mjs  mount the built lib/index.js and assert 17 tools, the favorites/settings routes and the hourly schedule
 ```
 
 ## Lifecycle and unloading

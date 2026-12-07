@@ -30,7 +30,6 @@
       "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./client": "./client/index.js",
     "./package.json": "./package.json"
   },
   "engines": {
@@ -41,7 +40,6 @@
   "files": [
     "lib/index.js",
     "lib/types/**/*.d.ts",
-    "client/index.js",
     "dsh.plugin.json",
     "cordis.patch.yml",
     "scripts",
@@ -56,21 +54,13 @@
     "build:client": "tsdown",
     "check:compat": "node scripts/check-dsh-compat.mjs",
     "smoke": "node scripts/smoke-bundle.mjs",
-    "test": "node scripts/test-peer-floor.mjs && node --experimental-strip-types scripts/test-bridge-core.mjs && node --experimental-strip-types scripts/test-loop-guard.mjs && node --experimental-strip-types scripts/test-handoff.mjs && node --experimental-strip-types scripts/test-monitor-loop.mjs && node --experimental-strip-types scripts/test-tools-create.mjs && node --experimental-strip-types scripts/test-config.mjs && node --experimental-strip-types scripts/test-tools-archived.mjs && node --experimental-strip-types scripts/test-tools-segments.mjs && node --experimental-strip-types scripts/test-auto-archive.mjs && node --experimental-strip-types scripts/test-favorites.mjs && node --experimental-strip-types scripts/test-settings-route.mjs && node scripts/test-client-bundle.mjs && node --experimental-strip-types --test scripts/test-v4.mjs",
+    "test": "node scripts/test-peer-floor.mjs && node --experimental-strip-types scripts/test-bridge-core.mjs && node --experimental-strip-types scripts/test-loop-guard.mjs && node --experimental-strip-types scripts/test-handoff.mjs && node --experimental-strip-types scripts/test-monitor-loop.mjs && node --experimental-strip-types scripts/test-tools-create.mjs && node --experimental-strip-types scripts/test-config.mjs && node --experimental-strip-types scripts/test-tools-archived.mjs && node --experimental-strip-types scripts/test-tools-segments.mjs && node --experimental-strip-types scripts/test-auto-archive.mjs && node --experimental-strip-types scripts/test-favorites.mjs && node --experimental-strip-types scripts/test-settings-route.mjs && node --experimental-strip-types --test scripts/test-v4.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepare": "tsdown"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-workspace",
-        "@deepseek-ai/dsh-client-locale"
-      ]
     }
   },
   "license": "MIT",
