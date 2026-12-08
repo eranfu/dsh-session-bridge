@@ -6,3 +6,5 @@ node_modules
 .dsh-compat.tsconfig.json
 # The source map is a build artifact and is not in the package's files list.
 lib/*.map
+/lib/
+*.tar.gz
