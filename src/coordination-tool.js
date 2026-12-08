@@ -9,30 +9,63 @@ const id = z.string().regex(/^[a-f0-9]{64}$/);
 const parties = { id, from: small(256), workKey: small(200) };
 const receipt = z.record(z.string(), z.json()).optional();
 const delivery = { messageId: small(256), receipt };
+const nativeSource = z.strictObject({ sessionId: small(256), seq, messageId: small(256), kind: z.enum(['user', 'relay']), senderSessionId: small(256).optional() });
+const citation = z.strictObject({ kind: z.literal('citation'), sessionId: small(256).optional(), seq });
+const work = { ...parties, to: small(256), nextAction: small(1600), open: z.strictObject(delivery),
+  answer: z.strictObject({ ...delivery, outcome: z.enum(['granted', 'declined', 'answered']), evidence: small(1200) }).optional(),
+  wait: z.strictObject({ cursor: seq, nextAction: small(1600) }).nullable().optional(),
+  release: z.strictObject({ ...delivery, messageId: small(256).optional(), evidence: small(1200) }).optional(),
+};
+
+// [dsh-session-bridge 2026-12-08 -06:00] The fork's first build returned
+// coordination_storage_unavailable: its v1 decoder refused historical handoffs
+// without source or with a citation, both shapes emitted by handoffCitation.
+// A single invalid record prevents the entire native domain from opening.
+// Match the v1 writer instead of dropping records or inventing provenance:
+// existing message IDs and receipts must still suppress duplicate dispatch.
+// The temporary regression opens both shapes and tests new native-inbox dispatch
+// and dedup; requests and continuations still require committed native provenance.
 export const COORDINATION_DOMAIN = Object.freeze({ name: 'session_bridge_coordination', version: 1, layout: 'per-record', tables: {
   records: { valueSchema: z.union([
     z.strictObject({ ...parties, kind: z.literal('record'), evidence: small(1200) }),
-    z.strictObject({ ...parties, kind: z.enum(['request', 'handoff', 'continuation']), to: small(256),
-      source: z.strictObject({ sessionId: small(256), seq, messageId: small(256), kind: z.enum(['user', 'relay']), senderSessionId: small(256).optional() }),
-      nextAction: small(1600), open: z.strictObject(delivery),
-      answer: z.strictObject({ ...delivery, outcome: z.enum(['granted', 'declined', 'answered']), evidence: small(1200) }).optional(),
-      wait: z.strictObject({ cursor: seq, nextAction: small(1600) }).nullable().optional(),
-      release: z.strictObject({ ...delivery, messageId: small(256).optional(), evidence: small(1200) }).optional(),
-    }),
+    z.strictObject({ ...work, kind: z.enum(['request', 'continuation']), source: nativeSource }),
+    z.strictObject({ ...work, kind: z.literal('handoff'), source: z.union([nativeSource, citation]).optional() }),
   ]) },
 } });
 
+const storageCodes = new Set(['already-open', 'backend-not-found', 'facet-unsupported', 'version-mismatch', 'malformed-medium', 'invalid-record', 'unknown-state', 'EACCES', 'EPERM', 'EROFS', 'ENOSPC']);
+const unavailable = (storageCode) => ({ accepted: false, dispatched: false, reason: 'coordination_storage_unavailable', storageCode });
+
 export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
-  let owner;
+  let opening;
   ctx.inject(['storageDomain'], scoped => {
-    scoped.effect(async () => {
-      const domain = await scoped.storageDomain.open(COORDINATION_DOMAIN);
-      const current = createCoordination(ctx, domain.table('records'));
-      owner = current;
+    scoped.effect(() => {
+      // [dsh-session-bridge 2026-12-08 -06:00] The mounted tool previously
+      // conflated a pending native open, a closed scope and an invalid record.
+      // Share the one native open, not a retry or a second ledger. Bind calls
+      // to this owner generation so a closing scope cannot admit a late send.
+      // The startup/dispose fixture exercises that barrier and its error codes.
+      const start = {};
+      opening = start;
+      start.ready = (async () => {
+        let domain;
+        try {
+          domain = await scoped.storageDomain.open(COORDINATION_DOMAIN);
+          const owner = createCoordination(ctx, domain.table('records'));
+          start.owner = owner;
+          return { domain, owner };
+        } catch (error) {
+          if (domain) await domain.close().catch(() => {});
+          return { error: storageCodes.has(error?.code) ? error.code : 'open-failed' };
+        }
+      })();
       return async () => {
-        if (owner === current) owner = undefined;
-        await current.close();
-        await domain.close();
+        if (opening === start) opening = undefined;
+        // Close synchronously before a just-committed reservation can resume transport.
+        const draining = start.owner?.close();
+        const result = await start.ready;
+        if (!result.owner) return;
+        try { await (draining ?? result.owner.close()); } finally { await result.domain.close(); }
       };
     }, 'session-bridge: coordination record owner');
   });
@@ -44,7 +77,8 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
       action: { type: 'string', enum: actions, description: 'request / handoff opens work; answer settles an open request; wait_release / unwait_release changes only your own release wait; release or record saves facts; read is passive. continuation is for a guarded existing-assignment consumer.' },
       sessionId: { type: 'string', description: 'Exact live owner for request/handoff/continuation. For an existing record the other participant is derived, not supplied.' },
       message: { type: 'string', description: 'Legacy argument; does not cause a send. Use the coordination operation or native human input instead.' },
-      sourceSeq: { type: 'integer', description: 'Exact committed local human or AI-relay input supporting this request/handoff; a guarded continuation cites the receiving assignment instead. A citation does not grant authority.' },
+      sourceSeq: { type: 'integer', description: 'Ordinary handoff: optional event number in the original work session, for citation only. Request or strict handoff: exact committed sender-local input. Continuation: exact committed input in the receiving session.' },
+      sourceSessionId: { type: 'string', description: 'Optional original work session for an ordinary handoff citation, paired with sourceSeq. A citation does not grant authority.' },
       workKey: { type: 'string', description: 'Same stable reference for the same real work/resource occurrence; do not mint another to repeat a send. Required to open work or keep a record.' },
       nextAction: { type: 'string', description: 'Only the concrete action the recipient needs now. For wait_release, YOUR blocked next action once the exact resource is available.' },
       coordinationId: { type: 'string', description: 'Exact ID of the previously recorded request or handoff. For answer, wait_release, unwait_release, release and read only.' },
@@ -62,16 +96,21 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
         const lines = value.record ? [JSON.stringify(value.record)]
           : delivered ? [`sent to ${value.sessionId}`, ...deliveryFeedbackLines(value)]
             : ['Coordination state (no new confirmed dispatch).', `dispatched: ${value.dispatched}`,
-              ...(value.reason ? [value.reason] : []), ...(value.strict ? strictSendFeedback(value) : [])];
+              ...(value.reason ? [value.reason] : []), ...(value.storageCode ? [`storage: ${value.storageCode}`] : []),
+              ...(value.strict ? strictSendFeedback(value) : [])];
         if (value.coordinationId) lines.push(`coordinationId: ${value.coordinationId} (read state; do not resend an unknown outcome)`);
         return [{ type: 'text', text: lines.join('\n') }];
       },
     },
     async execute(args, exec) {
       if (!args.action) return { accepted: false, dispatched: false, reason: 'no_coordination_operation' };
-      if (!owner) return { accepted: false, dispatched: false, reason: 'coordination_storage_unavailable' };
       if (args.waitForReply === true) return { accepted: false, dispatched: false, reason: 'use_request_for_material_answer' };
-      return owner.execute(args, exec);
+      const start = opening;
+      if (!start) return unavailable('not-mounted');
+      const result = await start.ready;
+      if (opening !== start) return unavailable('closed');
+      if (!result.owner) return unavailable(result.error);
+      return result.owner.execute(args, exec);
     },
   }));
 }

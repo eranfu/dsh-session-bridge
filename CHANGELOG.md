@@ -1,3 +1,9 @@
+# 0.9.0-team.2
+
+- Fix `coordination_storage_unavailable` after upgrading with existing handoffs. The native v1 record schema now accepts the original citation-only and source-less handoff shapes without rewriting receipt identities. Requests and guarded continuations still require committed native input; unknown sends are not replayed.
+- Handoffs share the active storage owner's one opening operation and cannot send through an owner that has closed. Native opening errors have a separate diagnostic code. The tool exposes the original session citation expected by Router handoffs; that citation does not grant authority.
+- New ordinary handoffs can resolve an exact existing offline recipient, whether or not it was archived. A delivery ID already reserved for that recipient is not reusable under another work key, even after the inbox has consumed the original.
+
 # Unreleased
 
 - **Raise the DSH floor to `>=0.2.2-rc.1` and follow the native session lifecycle owner.**
