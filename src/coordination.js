@@ -102,11 +102,17 @@ function handoffCitation(args) {
 function openingText(row) {
   const source = row.source;
   const reference = source?.sessionId ? `${source.sessionId} #${source.seq}` : source ? `#${source.seq} (source session not supplied)` : null;
-  return `${row.kind === 'request' ? 'Coordination request' : 'Work handoff'} ${row.id}\nWork: ${row.workKey}\nAction for this recipient: ${row.nextAction}`
-    + (reference ? `\nExisting work reference (not new authorization): ${reference}` : '')
-    + (row.kind === 'request' ? '\nUse session_bridge_send action=answer once with this coordinationId when there is a decision; do not acknowledge receipt.'
-      : row.kind === 'handoff' ? '\nDo not acknowledge receipt. Use action=release only when there is a resource state to record; it is quiet unless the other participant is actually waiting.'
-        : '\nContinue the existing assignment; no receipt reply.')
+  const body = `${row.kind === 'request' ? 'Coordination request' : 'Work handoff'} ${row.id}\nWork: ${row.workKey}\nAction for this recipient: ${row.nextAction}`
+    + (reference ? `\nExisting work reference (not new authorization): ${reference}` : '');
+  // [dsh-session-bridge 2026-12-08 -06:00] A delivered handoff with the old no-receipt
+  // footer was followed by an empty normal stop in the session log. The log cannot
+  // establish model intent; scope the restriction to peer receipts and say explicitly
+  // what to do in this turn. The offline relay fixture checks the delivered text.
+  if (row.kind === 'handoff') return body
+    + '\nTake the next authorized action now. Use tools when needed; if you cannot proceed or no action is needed, say why in this conversation. Report the actual result or blocker here; do not end with an empty reply.'
+    + '\nSkip the courtesy receipt to the sending session and do not repeat the handoff to the user. Use action=release only to record a resource state; only a waiting participant is notified.';
+  return body + (row.kind === 'request' ? '\nUse session_bridge_send action=answer once with this coordinationId when there is a decision; do not acknowledge receipt.'
+    : '\nContinue the existing assignment; no receipt reply.')
     + '\nDo the needed work without repeating this coordination to the user.';
 }
 
