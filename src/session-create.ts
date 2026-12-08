@@ -39,7 +39,7 @@ export interface BridgeSessionCaller {
 
 /** 创建参数：workspaceId/cwd 目标解析 + 可选标题/首条提示/模型覆盖。 */
 export interface CreateBridgeSessionOptions extends TargetCwdArgs {
-  /** 调用方（工具调用时的当前 agent）；缺省使用原生默认模型与预设。 */
+  /** 调用方（工具调用时的当前 agent），只用于发送者归属与 cwd；模型从不继承，预设缺省走原生默认。 */
   caller?: BridgeSessionCaller
   /** 调用方 cwd（优先于 caller.session.header.cwd，供工具显式传入）。 */
   callerCwd?: string
@@ -48,8 +48,9 @@ export interface CreateBridgeSessionOptions extends TargetCwdArgs {
   agentPreset?: string
   teamwork?: boolean
   requiredConnectors?: string[]
-  provider?: string
-  model?: string
+  /** 创建者明确选择的路由：provider/model 必填；模型提供 effort 档位时 reasoningEffort 也必填（session-lifecycle.js requireExplicitRoute）。 */
+  provider: string
+  model: string
   reasoningEffort?: string
   /** 会话 id 前缀（默认 `sb-`）。 */
   idPrefix?: string

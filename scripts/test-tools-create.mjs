@@ -51,6 +51,8 @@ function tolerantCtx() {
 
 const WS = { id: 'ws-1', path: 'D:/ws-one', sessionIds: [] }
 const CALLER_ROUTE = { provider: 'caller-provider', model: 'caller-model', reasoningEffort: 'high' }
+const EXPLICIT_ROUTE = { provider: 'p1', model: 'm1' }
+const CATALOG = { 'reasoner': { efforts: ['low', 'medium', 'high'], defaultEffort: 'low' }, 'plain': {} }
 
 function harness(options = {}) {
   const registered = new Map()
@@ -76,6 +78,7 @@ function harness(options = {}) {
   const published = []
   const native = nativeController({
     createThrows: options.createThrows === true,
+    ...(options.catalog === undefined ? {} : { catalog: options.catalog }),
     publish(sessionId, cwd) {
       const agent = {
         id: sessionId,
@@ -202,7 +205,13 @@ function harness(options = {}) {
   return {
     registered, caller, native, published, records, touches, followups, attached, rawCreateCalls,
     get createCalls() { return native.calls.create },
+    // Creation requires a creator-chosen route; tests that are not about routing get
+    // an explicit one (absent from any catalog, so it resolves unchanged). runRaw sends
+    // exactly the given arguments.
     async run(args, withCaller = false) {
+      return this.runRaw({ ...EXPLICIT_ROUTE, ...args }, withCaller)
+    },
+    async runRaw(args, withCaller = false) {
       const exec = {
         ...(withCaller ? { agent: caller } : {}),
         signal: new AbortController().signal,
@@ -289,14 +298,47 @@ await test('create: with no target and no caller cwd it refuses to guess', async
 // The native create entry owns blank-root composition: the bridge does not borrow
 // the caller's route or preset for a new session, and an explicit request is
 // validated by the target's own model owner before any first prompt.
-await test('create: omitting model settings uses the new session default, not the caller', async () => {
+await test('create: a missing provider or model is refused before anything is created', async () => {
+  for (const args of [{}, { provider: 'p1' }, { model: 'm1' }, { provider: ' ', model: 'm1' }, { provider: 'p1', model: '' }]) {
+    const h = harness()
+    await assert.rejects(() => h.runRaw({ cwd: 'D:/target', prompt: 'x', ...args }, true), /requires an explicit (provider|model)|missing required property "(provider|model)"/)
+    assert.equal(h.createCalls.length, 0, 'no session for ' + JSON.stringify(args))
+    assert.equal(h.published.length, 0)
+    assert.equal(h.records.length, 0)
+    assert.equal(h.followups.length, 0, 'the first task is never sent')
+  }
+})
+
+await test('create: a model with efforts requires an explicit effort; the catalog default is never applied', async () => {
+  const h = harness({ catalog: CATALOG })
+  await assert.rejects(() => h.runRaw({ cwd: 'D:/target', provider: 'p', model: 'reasoner' }, true), /requires an explicit reasoningEffort .*catalog default "low"/)
+  assert.equal(h.createCalls.length, 0)
+  assert.equal(h.published.length, 0)
+})
+
+await test('create: an unsupported or blank effort is refused before anything is created', async () => {
+  for (const args of [{ model: 'reasoner', reasoningEffort: 'xhigh' }, { model: 'plain', reasoningEffort: 'low' }, { model: 'reasoner', reasoningEffort: ' ' }]) {
+    const h = harness({ catalog: CATALOG })
+    await assert.rejects(() => h.runRaw({ cwd: 'D:/target', provider: 'p', ...args }, true), /Nothing was created/)
+    assert.equal(h.createCalls.length, 0, 'no session for ' + JSON.stringify(args))
+  }
+})
+
+await test('create: the chosen effort and a model without efforts are both honoured exactly', async () => {
+  const h = harness({ catalog: CATALOG })
+  const a = await h.runRaw({ cwd: 'D:/target', provider: 'p', model: 'reasoner', reasoningEffort: 'high' }, true)
+  assert.deepEqual(a.settings.selection, { provider: 'p', model: 'reasoner', reasoningEffort: 'high' })
+  const b = await h.runRaw({ cwd: 'D:/target', provider: 'p', model: 'plain' }, true)
+  assert.deepEqual(b.settings.selection, { provider: 'p', model: 'plain' })
+  assert.equal(h.createCalls.length, 2)
+})
+
+await test('create: the caller route is never inherited', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target' }, true)
-  assert.deepEqual(h.published[0].model.current(), { provider: 'default-provider', model: 'default-model' },
-    'the caller route is not inherited')
-  assert.equal(h.records[0].provider, 'default-provider')
-  assert.equal(h.records[0].model, 'default-model')
-  assert.deepEqual(h.native.calls.requireModel, [], 'nothing was overridden')
+  assert.deepEqual(h.published[0].model.current(), EXPLICIT_ROUTE, 'only the creator-chosen route applies')
+  assert.equal(h.records[0].provider, 'p1')
+  assert.equal(h.records[0].model, 'm1')
 })
 
 await test('create: an explicit route is applied to the new session and validated', async () => {
@@ -316,9 +358,8 @@ await test('create: an explicit agentPreset is requested and read back', async (
 await test('create: without a preset the native default applies and no preset is asserted', async () => {
   const h = harness()
   await h.run({ cwd: 'D:/target' })
-  assert.deepEqual(h.published[0].model.current(), { provider: 'default-provider', model: 'default-model' })
+  assert.deepEqual(h.published[0].model.current(), EXPLICIT_ROUTE)
   assert.deepEqual(h.native.calls.create.map((call) => call.agentPreset), [undefined], 'no caller preset is borrowed')
-  assert.deepEqual(h.native.calls.requireModel, [], 'no override was requested')
 })
 
 // --- first prompt is withheld rather than sent into a broken session ----------

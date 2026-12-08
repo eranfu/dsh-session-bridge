@@ -82,7 +82,7 @@ function harness(options = {}) {
       status: opts.status ?? 'running',
       options: { provider: 'test-provider', model: 'test-model' },
       ctx: tolerantCtx(),
-      model: modelOwner({ provider: 'test-provider', model: 'test-model' }),
+      model: modelOwner(opts.route ?? { provider: 'test-provider', model: 'test-model' }),
       session: {
         id,
         header: { cwd: opts.cwd ?? 'D:/work', ...(opts.header ?? {}) },
@@ -187,13 +187,15 @@ function baseConfig(sessionId, extra = {}) {
 // --- the reported case --------------------------------------------------------
 await test('loop → transfer: successor created, old session cancelled, monitor migrated', async () => {
   const h = harness()
-  h.addAgent('main', { events: [turnStart(0), userMsg(1, '实现 X 功能'), assistantReasoning(2, LOOP_TEXT)] })
+  const route = { provider: 'loop-provider', model: 'loop-model', reasoningEffort: 'high' }
+  h.addAgent('main', { route, events: [turnStart(0), userMsg(1, '实现 X 功能'), assistantReasoning(2, LOOP_TEXT)] })
   h.monitor.start(baseConfig('main'))
   await h.monitor.tickNow()
 
   assert.equal(h.createCalls.length, 1, 'exactly one successor session')
   const newId = h.createCalls[0].sessionId
   assert.notEqual(newId, 'main')
+  assert.deepEqual(h.agents.get(newId).model.current(), route, 'successor carries the looping session route explicitly, no default')
 
   const handoff = h.followups.find((item) => item.id === newId)
   assert.ok(handoff !== undefined, 'handoff prompt sent to the successor')

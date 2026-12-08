@@ -705,11 +705,20 @@ export class SessionMonitor {
 
     let created: CreatedBridgeSession
     try {
+      // [session-bridge-sender-patch 2026-12-08 -06:00] Creation no longer has defaults: the
+      // successor continues the SAME task, so it carries the looping session's own current
+      // route (the one its creator or member chose), read from its native model owner.
+      // An unreadable route fails the transfer and keeps the original monitor.
+      const route = (agent as unknown as { model?: { current?: () => { provider?: unknown; model?: unknown; reasoningEffort?: unknown } } }).model?.current?.()
+      if (typeof route?.provider !== 'string' || typeof route.model !== 'string') throw new Error('cannot read the looping session route for its successor')
       created = await createBridgeSession(this.ctx, this.registry, {
         caller: { ctx: agent.ctx, session: agent.session as unknown as BridgeSessionCaller['session'] },
         callerCwd: agent.session.header.cwd,
         title: (config.label ?? 'session') + ' (loop-transfer)',
         prompt: handoff,
+        provider: route.provider,
+        model: route.model,
+        ...(typeof route.reasoningEffort === 'string' ? { reasoningEffort: route.reasoningEffort } : {}),
       })
     } catch (error) {
       entry.lastNote = '循环转移失败（保持原监控）: ' + String(error)

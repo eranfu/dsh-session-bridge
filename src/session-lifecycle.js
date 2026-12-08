@@ -243,6 +243,44 @@ export async function resumeNativeBridgeAgent(ctx, sessionId, options = {}) {
   }
 }
 
+/**
+ * [session-bridge-sender-patch 2026-12-08 -06:00]
+ * Symptom: a session created through session_bridge_create without reasoningEffort ran
+ * gpt-6.2-astra at "low", and the member's later switch to another model carried "low" along.
+ * Evidence: create applied overrides only when present; otherwise resolveCallConfig
+ * materialized the catalog defaultEffort (dsh-llm 0.2.2-rc.5 resolveCallWithInfo).
+ * Choice (member decision): the creator must choose the route. provider and model are
+ * mandatory, and reasoningEffort is mandatory whenever the model offers efforts; a model
+ * without efforts must omit it (the Host rejects any effort there). Everything is checked
+ * against the Host's own call-config resolution BEFORE controller.create, so a refusal
+ * leaves no session behind and the bridge never substitutes a default.
+ */
+async function requireExplicitRoute(ctx, options) {
+  const route = `${String(options.provider)}/${String(options.model)}`;
+  for (const key of ['provider', 'model']) {
+    if (typeof options[key] !== 'string' || options[key].trim() === '') {
+      throw new TypeError(`session bridge create requires an explicit ${key} chosen by the creator; new-session defaults are never used. Nothing was created.`);
+    }
+  }
+  const effort = options.reasoningEffort;
+  if (effort !== undefined && (typeof effort !== 'string' || effort.trim() === '')) {
+    throw new TypeError('session bridge create: reasoningEffort must be a non-empty effort id when given. Nothing was created.');
+  }
+  requireMethod(ctx.llm, 'resolveCallConfig', 'llm');
+  let resolved;
+  try {
+    resolved = await ctx.llm.resolveCallConfig({ provider: options.provider, model: options.model, ...(effort === undefined ? {} : { reasoningEffort: effort }) });
+  } catch (cause) {
+    throw new Error(`session bridge create refused ${route}${effort === undefined ? '' : '/' + effort}: ${cause?.message ?? String(cause)}. Nothing was created.`, { cause });
+  }
+  if (effort === undefined && resolved?.reasoningEffort !== undefined) {
+    throw new TypeError(`session bridge create requires an explicit reasoningEffort for ${route}: this model offers reasoning efforts and the catalog default "${String(resolved.reasoningEffort)}" is never applied silently. Nothing was created.`);
+  }
+  if (resolved?.provider !== options.provider || resolved?.model !== options.model || resolved?.reasoningEffort !== effort) {
+    throw new Error(`session bridge create: the Host resolved ${route} to a different route; refusing to create with a selection the creator did not choose. Nothing was created.`);
+  }
+}
+
 /** [session-bridge-sender-patch 2026-12-01 -06:00] The previous adapter selected the caller's
  * model and preset when create omitted them. rc.5 sessionController.create owns blank-root
  * composition; use its public entry and the target's local model owner before any handoff.
@@ -253,6 +291,7 @@ export async function createNativeBridgeAgent(ctx, options) {
   if (options.caller && ctx.agents.get(options.caller.session.id)?.session !== options.caller.session) {
     throw new Error('session bridge create requires the exact live caller');
   }
+  await requireExplicitRoute(ctx, options);
   const { sessionId, cwd, agentPreset, teamwork } = options;
   const required = options.requiredConnectors === undefined ? [] : options.requiredConnectors;
   if (!Array.isArray(required) || required.some(id => typeof id !== 'string' || !id.trim() || id.trim() !== id)) throw new TypeError('requiredConnectors must contain connector ids');
@@ -269,7 +308,8 @@ export async function createNativeBridgeAgent(ctx, options) {
     if (created.sessionId !== sessionId || !agent || agent.session.header.origin === 'subagent') throw new Error('unexpected created identity');
     if (agentPreset !== undefined && created.agentPreset !== agentPreset) throw new Error('preset readback mismatch');
     const overrides = overridesOf(options);
-    if (Object.keys(overrides).length) await selectOverrides(ctx, nativeOwner(ctx), agent, overrides);
+    const { after } = await selectOverrides(ctx, nativeOwner(ctx), agent, overrides);
+    if (OVERRIDE_KEYS.some(key => after[key] !== options[key])) throw new Error('route readback differs from the creator-chosen route');
     if (teamwork !== undefined && teams.isEnabled(agent) !== teamwork) await teams.setEnabled(agent, teamwork);
     const actualTeam = teams?.isEnabled?.(agent);
     if (teamwork !== undefined && actualTeam !== teamwork) throw new Error('teamwork readback mismatch');

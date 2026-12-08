@@ -16,9 +16,13 @@ export function modelOwner(initial) {
  * @param {(sessionId: string, cwd: string) => object} options.publish  creates and registers the live agent stub
  * @param {object} [options.defaultSelection]  route a fresh native agent starts with
  * @param {boolean} [options.createThrows]  make native creation fail
+ * @param {Record<string, { efforts?: string[], defaultEffort?: string }>} [options.catalog]
+ *   per-model reasoning info mirroring dsh-llm resolveCallWithInfo: no `efforts` rejects any
+ *   effort, otherwise an omitted effort materializes `defaultEffort` and an unknown one throws.
+ *   Models absent from the catalog resolve unchanged.
  */
-export function nativeController({ publish, defaultSelection = { provider: 'default-provider', model: 'default-model' }, createThrows = false }) {
-  const calls = { compose: [], create: [], requireModel: [] }
+export function nativeController({ publish, defaultSelection = { provider: 'default-provider', model: 'default-model' }, createThrows = false, catalog = {} }) {
+  const calls = { compose: [], create: [], requireModel: [], resolve: [] }
   const controller = {
     async resolveAgent() { return { error: new Error('resume is not used by this fixture') } },
     // rc.5 owns blank-root composition: the bridge calls this one public entry and
@@ -41,6 +45,19 @@ export function nativeController({ publish, defaultSelection = { provider: 'defa
     },
     commands: { async requireModel(request) { calls.requireModel.push(request) } },
   }
-  const llm = { async resolveCallConfig(config) { return { ...config } } }
+  const llm = {
+    async resolveCallConfig(config) {
+      calls.resolve.push({ ...config })
+      const info = catalog[config.model]
+      if (info === undefined) return { ...config }
+      if (info.efforts === undefined) {
+        if (config.reasoningEffort !== undefined) throw new Error(`model "${config.model}" does not support reasoning effort "${config.reasoningEffort}"`)
+        return { ...config }
+      }
+      const effective = config.reasoningEffort ?? info.defaultEffort
+      if (effective !== undefined && !info.efforts.includes(effective)) throw new Error(`model "${config.model}" does not support reasoning effort "${effective}"`)
+      return effective === undefined ? { ...config } : { ...config, reasoningEffort: effective }
+    },
+  }
   return { controller, llm, calls }
 }

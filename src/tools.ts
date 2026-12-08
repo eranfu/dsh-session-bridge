@@ -144,8 +144,8 @@ interface CreateArgs {
   title?: string
   prompt?: string
   agentPreset?: string
-  provider?: string
-  model?: string
+  provider: string
+  model: string
   reasoningEffort?: string
   waitForReply?: boolean
   timeoutMs?: number
@@ -156,7 +156,7 @@ function registerCreate(env: BridgeEnv): void {
     name: 'session_bridge_create',
     description: focusedDescription('Create a NEW main session (a top-level session that also appears in the DSH session list) and optionally send its first prompt. '
       + 'Workspace group and working directory are resolved together. workspaceId plus cwd: the session belongs to that workspace and works in cwd (any directory, such as a task copy, git worktree or subdirectory of the project). cwd alone: it joins the registered workspace that owns cwd (the workspace root, a subdirectory of it, or a git linked worktree of its checkout), otherwise it stays ungrouped. workspaceId alone: it works in the workspace root. Such a session is created at the workspace root and enters cwd through the native working-directory service before its first prompt; the result reports workspaceId and workingDirectory, or workingDirectoryError (then do not create another session; use working_directory cd inside it). With neither, the caller\'s current workspace is used. '
-      + 'Choose the preset, authorized model and effort, Team mode and necessary member-enabled connectors for this assignment before sending its first task. Omitted settings use new-session defaults, not the caller. Pass requiredConnectors for any connector the first task depends on. A pending-connectors result retains the original task and automatically requests the exact missing authorization. The member approves; the task continues in this same session only after admission. Do not create or send again on pending or unknown delivery; when a non-empty title is given, the real session title is set through the official session/rename service (session_bridge_rename), so each session is readable at a glance. '
+      + 'Choose the preset, authorized model and effort, Team mode and necessary member-enabled connectors for this assignment before sending its first task. provider and model are REQUIRED, and reasoningEffort is REQUIRED whenever that model offers reasoning efforts (omit it only for a model without efforts); a missing or unsupported choice is refused before any session exists, and the bridge never falls back to new-session or catalog defaults or to the caller. Omitted preset and Team mode use new-session defaults. Pass requiredConnectors for any connector the first task depends on. A pending-connectors result retains the original task and automatically requests the exact missing authorization. The member approves; the task continues in this same session only after admission. Do not create or send again on pending or unknown delivery; when a non-empty title is given, the real session title is set through the official session/rename service (session_bridge_rename), so each session is readable at a glance. '
       + 'Returns the new session id; with waitForReply=true it blocks until the first assistant reply completes and returns it.'),
     parameters: {
       workspaceId: { type: 'string', description: 'Workspace the new session belongs to (from session_bridge_find). Combine with cwd to work in another directory (task copy, worktree, subdirectory) while staying in this workspace group; alone, the session works in the workspace root.' },
@@ -165,9 +165,9 @@ function registerCreate(env: BridgeEnv): void {
       prompt: { type: 'string', description: 'Optional first AI handoff for a concrete authorized assignment. Keep the original source and scope. Omit for a blank session.' },
       requiredConnectors: { type: "array", items: { type: "string" }, description: "Connector catalog ids needed for the first task. Requests missing authorization for the exact service and waits for target admission. Never approves for the member or overrides a disabled connector." }, teamwork: { type: "boolean", description: "Set the Team task board for this new root only. Omit for native default. Team mode does not grant delegation tools." },
       agentPreset: { type: 'string', description: 'Optional agent preset id for composition.' },
-      provider: { type: 'string', description: 'LLM provider for this task (omitted: new-session default).' },
-      model: { type: 'string', description: 'LLM model for this task (omitted: new-session default).' },
-      reasoningEffort: { type: 'string', description: 'Reasoning effort override for the new session.' },
+      provider: { type: 'string', required: true, description: 'LLM provider chosen by the creator for this task. Required; there is no default.' },
+      model: { type: 'string', required: true, description: 'LLM model chosen by the creator for this task. Required; there is no default.' },
+      reasoningEffort: { type: 'string', description: 'Reasoning effort chosen by the creator. Required whenever the model offers reasoning efforts (the catalog default is never applied silently); omit only for a model without efforts.' },
       waitForReply: { type: 'boolean', description: 'When true and prompt is given, wait for the first assistant reply (default false).' },
       timeoutMs: { type: 'number', description: 'Wait timeout in milliseconds (default 180000, max 3600000).' },
     },
@@ -202,8 +202,10 @@ function registerCreate(env: BridgeEnv): void {
         ...(typeof args.prompt === 'string' ? { prompt: args.prompt } : {}),
         ...(typeof args.agentPreset === 'string' ? { agentPreset: args.agentPreset } : {}),
         ...(args.requiredConnectors === undefined ? {} : { requiredConnectors: args.requiredConnectors }), ...(typeof args.teamwork === "boolean" ? { teamwork: args.teamwork } : {}),
-        ...(typeof args.provider === 'string' ? { provider: args.provider } : {}),
-        ...(typeof args.model === 'string' ? { model: args.model } : {}),
+        // [session-bridge-sender-patch 2026-12-08 -06:00] The creator chooses the route;
+        // createNativeBridgeAgent refuses a missing one before creating anything.
+        provider: args.provider,
+        model: args.model,
         ...(typeof args.reasoningEffort === 'string' ? { reasoningEffort: args.reasoningEffort } : {}),
       })
 

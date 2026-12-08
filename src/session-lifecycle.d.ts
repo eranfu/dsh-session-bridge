@@ -7,6 +7,11 @@ export interface BridgeModelOverrides {
   reasoningEffort?: string;
 }
 export interface BridgeNativeCreateOptions extends BridgeModelOverrides {
+  /** Creator-chosen route; creation refuses before anything exists when missing. */
+  provider: string;
+  model: string;
+  /** Required when the model offers reasoning efforts; must be omitted when it does not. */
+  reasoningEffort?: string;
   sessionId: string;
   cwd: string;
   agentPreset?: string;

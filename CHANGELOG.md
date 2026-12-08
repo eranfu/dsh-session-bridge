@@ -1,3 +1,9 @@
+# 0.9.0-team.3
+
+- **`session_bridge_create` no longer falls back to default model settings.** Before, leaving out `reasoningEffort` let the Host apply the model catalog's default effort. A new session could start at a low effort nobody had chosen, and that effort stayed with the session when it switched models. Now the creator must pass `provider` and `model`. `reasoningEffort` is also required for any model that offers efforts, and must be left out for a model that does not. The plugin checks the choice with the Host's own call-config resolution before anything is created. A missing, unsupported or silently defaulted choice is refused, with no session, registry record or first task left behind. After creation, the selection is read back and must match exactly.
+- The loop-transfer successor continues the same task, so it gets the looping session's current route explicitly. If that route cannot be read, the transfer fails and the original monitor stays in place.
+- The preset and Team mode still use the new-session defaults when left out.
+
 # 0.9.0-team.2
 
 - Fix `coordination_storage_unavailable` after upgrading with existing handoffs. The native v1 record schema now accepts the original citation-only and source-less handoff shapes without rewriting receipt identities. Requests and guarded continuations still require committed native input; unknown sends are not replayed.
