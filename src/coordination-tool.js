@@ -96,12 +96,27 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
     }, 'session-bridge: coordination record owner');
   });
 
+  // [dsh-session-bridge 2026-12-09 -06:00] Symptom: the model-visible contract
+  // contradicted the code. The description said "exact live owner" and "Do not
+  // resume/unarchive", but an ordinary handoff (transport() in coordination.js)
+  // restores an existing offline recipient through sessionController.resolveAgent
+  // and unarchives an archived one before dispatch. The render also dropped the
+  // "Do not resend" line for targetPreparation/recordResult unknown_do_not_resend.
+  // Evidence: the parent-repo patch dsh/session-bridge-sender-patch/coordination-tool.js
+  // (last at 914bd92e^) carried this wording and render lines; they were lost when
+  // the fork replaced the patch (734167d/ccbdd21 rewrote the text). Why: a model
+  // told "live only, never unarchive" will not hand off to a cold/archived owner,
+  // and one not told "Do not resend" on an unknown preparation may resend.
+  // Choice: restore the old patch wording, corrected to what the code does now
+  // (offline restore, live+unarchived rule for request/answer/release/strict/
+  // continuation); text only, no behaviour change. Verified by a temporary check
+  // that fails on e7c3d99 and passes here (description, params, render lines).
   ctx.tools.register(defineTool({
     name: 'session_bridge_send',
-    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact live owner; cite the native input and use a stable workKey for this occurrence. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. Do not resume/unarchive or switch routes to recover a refused or uncertain send. Native user sends are separate.'),
+    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact owner; use a stable workKey for this occurrence. Hand off only work already authorized. A request (citing your committed native input), answer, release notification, continuation or strict send (expectedSeq) reaches only a live, unarchived owner and is otherwise refused. An ordinary handoff may cite the original source; it restores its existing offline recipient and unarchives it if needed (it never creates a session), and wakes normal work without rearming any Goal. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. Do not retry an uncertain send or switch routes to recover one. Native user sends are separate.'),
     parameters: {
       action: { type: 'string', enum: actions, description: 'request / handoff opens work; answer settles an open request; wait_release / unwait_release changes only your own release wait; release or record saves facts; read is passive. continuation is for a guarded existing-assignment consumer.' },
-      sessionId: { type: 'string', description: 'Exact live owner for request/handoff/continuation. For an existing record the other participant is derived, not supplied.' },
+      sessionId: { type: 'string', description: 'Exact owner for request/handoff/continuation. Requests, continuations and strict sends need it live and unarchived; only an ordinary handoff restores an existing offline recipient or unarchives an archived one. For an existing record the other participant is derived, not supplied.' },
       message: { type: 'string', description: 'Legacy argument; does not cause a send. Use the coordination operation or native human input instead.' },
       sourceSeq: { type: 'integer', description: 'Ordinary handoff: optional event number in the original work session, for citation only. Request or strict handoff: exact committed sender-local input. Continuation: exact committed input in the receiving session.' },
       sourceSessionId: { type: 'string', description: 'Optional original work session for an ordinary handoff citation, paired with sourceSeq. A citation does not grant authority.' },
@@ -112,7 +127,7 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
       evidence: { type: 'string', description: 'Minimal decision, release observation or local fact and its checkable reference. For answer, release or record.' },
       mode: { type: 'string', enum: ['steer', 'queue'], description: 'steer (default) delivers at the next step boundary without stopping work; queue deliberately schedules a later turn. For opening work only.' },
       expectedSeq: { type: 'integer', description: 'Strict send: exact last committed target event, with messageId. Live idle, unchanged and unarchived only, with no pending input/open turn.' },
-      messageId: { type: 'string', description: 'Strict send: stable paired ID for exact reconciliation. Never change it in order to resend.' },
+      messageId: { type: 'string', description: 'Strict send: stable paired ID for exact reconciliation. On an ordinary handoff, an optional stable ID for exact readback without a cursor (not a fence). Never change it in order to resend.' },
       waitForReply: { type: 'boolean', description: 'Only false or omitted. Open a request for an actual decision; do not wait for a courtesy reply.' },
     },
     output: {
@@ -124,6 +139,9 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
             : ['Coordination state (no new confirmed dispatch).', `dispatched: ${value.dispatched}`,
               ...(value.reason ? [value.reason] : []), ...(value.storageCode ? [`storage: ${value.storageCode}`] : []),
               ...(value.strict ? strictSendFeedback(value) : [])];
+        if (delivered && value.unarchived) lines.push('The recipient was unarchived before dispatch.');
+        if (value.targetPreparation === 'unknown_do_not_resend') lines.push('Recipient preparation outcome is unknown; reconcile before acting. Do not resend.');
+        if (value.recordResult === 'unknown_do_not_resend') lines.push('The delivery receipt could not be recorded; the outcome above stands. Do not resend.');
         if (value.coordinationId) lines.push(`coordinationId: ${value.coordinationId} (read state; do not resend an unknown outcome)`);
         return [{ type: 'text', text: lines.join('\n') }];
       },

@@ -540,11 +540,13 @@ the injector's hot reload). This plugin unloads cleanly: it registers no
 loader-level state, its tools are disposed with the plugin fiber, and the
 monitor's timer is released through `ctx.effect` on unload.
 
-One consequence of that ownership model: sessions created by
-`session_bridge_create` are owned by the plugin fiber (the agent is created
-under the plugin's context), so **unloading or reloading the plugin stops their
-live agents**. The sessions themselves are persisted and show as offline; bring
-one back with `session_bridge_resume`. Monitor watchdogs also stop on unload.
+Sessions created by `session_bridge_create` are not owned by the plugin: they
+are created through the Host's native Session Controller (`sessionController.create`),
+the same owner the UI uses, so **unloading or reloading the plugin does not stop
+them**; their live agents keep running. What does stop on unload is the plugin's
+own background work: monitor watchdogs (their entries are cleared and are not
+restored on reload — start them again with `session_bridge_monitor_start`), the
+hourly auto-archive schedule and the coordination answer-retry sweep.
 
 ## License
 

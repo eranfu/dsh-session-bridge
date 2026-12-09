@@ -1,3 +1,10 @@
+# 0.9.0-team.6
+
+- **`session_bridge_send` now describes what it actually does.** The tool description said every recipient must be a live owner and told the model never to resume or unarchive one. In fact an ordinary handoff restores an existing offline recipient and unarchives an archived one before delivering. The description now says so. It also states that requests, answers, release notifications, continuations and strict sends reach only a live, unarchived owner. This wording was in the old team patch (`session-bridge-sender-patch`) and was lost when the fork replaced it. Text only; delivery behaviour is unchanged.
+- **Unknown outcomes say "Do not resend" again.** When preparing the recipient (restore or unarchive) has an unknown result, or the delivery receipt could not be stored, the output prints an explicit do-not-resend line again. A delivered handoff that had to unarchive its recipient says so as well. These lines were lost in the same migration.
+- `dsh.plugin.json` now lists `session_bridge_rename` under `contributes.tools`. The tool was already registered and covered by the smoke check; only the manifest list was missing it.
+- README: unloading or reloading the plugin does not stop sessions created by `session_bridge_create`. They are created through the Host's native Session Controller, not under the plugin. Unloading stops only the plugin's own background work (monitor watchdogs, auto-archive schedule, answer-retry sweep).
+
 # 0.9.0-team.5
 
 - **An answer that could not be delivered is no longer treated as already sent.** Before, a coordination `answer` refused at dispatch time was still stored as the recorded decision, and every later call returned `already_recorded_do_not_send_again` from that stored receipt. The requester therefore never received the decision, and nothing in the record said it was undelivered.
