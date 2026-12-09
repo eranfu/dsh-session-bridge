@@ -1,3 +1,14 @@
+# 0.9.0-team.5
+
+- **An answer that could not be delivered is no longer treated as already sent.** Before, a coordination `answer` refused at dispatch time was still stored as the recorded decision, and every later call returned `already_recorded_do_not_send_again` from that stored receipt. The requester therefore never received the decision, and nothing in the record said it was undelivered.
+  Now a receipt that proves nothing was sent (`dispatched: false`) is retryable, not final. The stored decision is re-attempted on the next call and by a background sweep while its author session is live, so it arrives without anyone remembering to retry. The retry reuses the same `messageId`, so native inbox de-duplication keeps it at-most-once. Outcomes that are dispatched or unknown are still never replayed.
+- **A paused Goal no longer blocks delivery to that session.** A paused or loosely-armed Goal pauses the recipient's own automatic continuation; it does not make the agent unable to receive input. Answers and release notifications were refused with `target_paused`, which hid the decision behind a state the sender could not change. The pause is now left to the native input owner, as the ordinary handoff path already did. Archived, cancelled and unavailable targets are still refused. Receipts already stored with `target_paused` are healed by the retry instead of staying permanently lost.
+- Fix a version mismatch that made the release check fail on its own: `dsh.plugin.json` still declared `0.9.0-team.3` after `package.json` moved to `0.9.0-team.4`.
+
+# 0.9.0-team.4
+
+- Act on handoffs without a courtesy receipt (commit `bf79a17`).
+
 # 0.9.0-team.3
 
 - **`session_bridge_create` no longer falls back to default model settings.** Before, leaving out `reasoningEffort` let the Host apply the model catalog's default effort. A new session could start at a low effort nobody had chosen, and that effort stayed with the session when it switched models. Now the creator must pass `provider` and `model`. `reasoningEffort` is also required for any model that offers efforts, and must be left out for a model that does not. The plugin checks the choice with the Host's own call-config resolution before anything is created. A missing, unsupported or silently defaulted choice is refused, with no session, registry record or first task left behind. After creation, the selection is read back and must match exactly.

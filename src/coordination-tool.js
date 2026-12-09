@@ -36,6 +36,17 @@ export const COORDINATION_DOMAIN = Object.freeze({ name: 'session_bridge_coordin
 const storageCodes = new Set(['already-open', 'backend-not-found', 'facet-unsupported', 'version-mismatch', 'malformed-medium', 'invalid-record', 'unknown-state', 'EACCES', 'EPERM', 'EROFS', 'ENOSPC']);
 const unavailable = (storageCode) => ({ accepted: false, dispatched: false, reason: 'coordination_storage_unavailable', storageCode });
 
+// [dsh-session-bridge 2026-12-09 -06:00] Symptom: an undelivered coordination answer
+// sat in the durable record until the sender happened to call again, so the decision
+// was effectively lost and nothing surfaced it. Evidence: this session's answer to
+// coordination 3249c7c5… was refused at dispatch time and stayed unsent while every
+// later read showed it as the recorded answer. Why: records are only written on an
+// explicit call, so a refused send had no owner to retry it. Choice: a background
+// sweep re-attempts undelivered answers while their author is live, using the same
+// owner and messageId (native inbox dedup keeps it at-most-once). It never touches
+// unknown outcomes. Verified by the unsent-answer retry regression.
+export const COORDINATION_RETRY_MS = 60_000;
+
 export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
   let opening;
   ctx.inject(['storageDomain'], scoped => {
@@ -59,8 +70,23 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
           return { error: storageCodes.has(error?.code) ? error.code : 'open-failed' };
         }
       })();
+      // Same owner generation as the tool: a closing scope must not schedule another
+      // sweep, and the interval is cleared with this effect. Cordis scoped contexts
+      // expose the fork-scoped timer; fall back to the plugin context if not.
+      const timers = typeof scoped.setInterval === 'function' ? scoped : ctx;
+      let timer;
+      if (typeof timers.setInterval === 'function') {
+        timer = timers.setInterval(() => {
+          if (opening !== start) return;
+          void start.ready.then(async result => {
+            if (opening !== start || !result.owner) return;
+            try { await result.owner.sweepAnswers(); } catch { /* a failed sweep must not crash the host */ }
+          }).catch(() => {});
+        }, COORDINATION_RETRY_MS);
+      }
       return async () => {
         if (opening === start) opening = undefined;
+        if (timer !== undefined) { try { timers.clearInterval?.(timer); } catch { /* noop */ } }
         // Close synchronously before a just-committed reservation can resume transport.
         const draining = start.owner?.close();
         const result = await start.ready;

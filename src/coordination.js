@@ -72,8 +72,19 @@ export function liveTarget(ctx, targetId) {
   if (!canTakeTurn(agent)) return { reason: 'target_not_available' };
   const phase = agent.phase;
   if (phase.kind === 'running' ? phase.abort?.signal.aborted !== false : lastBoundary(agent.session)) return { reason: 'target_cancelled' };
-  const goal = ctx.get?.('goals')?.get(agent);
-  if (goal?.phase === 'paused' || (goal?.phase === 'active' && goal.activation !== 'armed')) return { reason: 'target_paused' };
+  // [dsh-session-bridge 2026-12-09 -06:00] Symptom: a coordination answer to a
+  // recipient whose Goal was paused came back `target_paused`, dispatched:false,
+  // and the open request stayed unanswered with nothing sent. Evidence: this
+  // session's answer to coordination 3249c7c5… reported `target_paused` while the
+  // recipient was a live, unarchived agent that could still take a turn. Why: a
+  // paused/loosely-armed Goal pauses that session's own automatic continuation; it
+  // does not make the agent refuse input, and the ordinary handoff path already
+  // relies on the native owner (turn ordering, Goal resume) instead of fencing on
+  // pause. Refusing here hid the answer behind a state the sender cannot change.
+  // Choice: keep only refusals that mean "this agent cannot receive now"
+  // (archived, cancelled, not available); leave pause to the native input owner.
+  // Verified by the paused-recipient regression below; it does not claim the
+  // paused session will act on the input before its owner resumes it.
   return { agent };
 }
 
@@ -125,6 +136,25 @@ function priorResult(row, entry) {
   return { ...(entry.receipt ?? { accepted: 'unknown', dispatched: 'unknown', messageId: entry.messageId }),
     coordinationId: row.id, duplicate: true, reason: 'already_recorded_do_not_send_again' };
 }
+
+// [dsh-session-bridge 2026-12-09 -06:00] Symptom: a decision that never left was
+// reported as `dispatched:false` once and then frozen — a second identical answer
+// call returned `already_recorded_do_not_send_again` from the stored receipt, so
+// the requester could never receive it and nothing surfaced the gap. Evidence: this
+// session's answer to coordination 3249c7c5… returned target_paused, and the follow-
+// up read still showed the same unsent receipt as the recorded answer. Why: the
+// answer branch treated any stored `answer` as a settled decision regardless of
+// whether it was ever delivered. Choice: a receipt that proves nothing was sent
+// (dispatched === false) is retryable, not final; keep it durable, re-check it on a
+// later call and from the background sweep, and only permanent refusals stay
+// settled. Unknown outcomes are never retried here — those keep their do-not-resend
+// receipt. Verified by the unsent-answer retry regression; it does not claim the
+// recipient acts on the input before its own owner resumes it.
+// `target_paused` is included so records already stored by the old pause fence are
+// healed rather than staying permanently lost.
+const RETRYABLE_ANSWER_REASONS = new Set(['target_paused', 'target_not_available', 'target_cancelled', 'archived']);
+const answerSettled = entry => entry?.receipt?.dispatched !== false;
+const answerRetryable = entry => entry?.receipt?.dispatched === false && RETRYABLE_ANSWER_REASONS.has(entry.receipt.reason);
 
 export function createCoordination(ctx, table) {
   let tail = Promise.resolve(), closing = false;
@@ -323,10 +353,17 @@ export function createCoordination(ctx, table) {
     if (row.open.receipt?.accepted !== true) return noSend('opening_delivery_unconfirmed');
     if (action === 'answer') {
       if (row.kind !== 'request' || caller.id !== row.to) return noSend('no_open_request_to_answer');
-      if (row.answer) return priorResult(row, row.answer);
-      if (!['granted', 'declined', 'answered'].includes(args.outcome) || !text(args.evidence, 1200)) return noSend('decision_and_fact_required');
+      // A recorded answer stands only if it was actually delivered. An undelivered
+      // one is re-attempted on the next call (same messageId, so the native inbox
+      // still dedups) instead of being reported as an already-sent decision.
+      if (row.answer && answerSettled(row.answer)) return priorResult(row, row.answer);
+      if (!row.answer || !answerRetryable(row.answer)) {
+        if (!['granted', 'declined', 'answered'].includes(args.outcome) || !text(args.evidence, 1200)) return noSend('decision_and_fact_required');
+      }
       const messageId = `answer-${row.id}`;
-      const answer = { outcome: args.outcome, evidence: args.evidence.trim(), messageId };
+      const answer = row.answer && answerRetryable(row.answer)
+        ? row.answer
+        : { outcome: args.outcome, evidence: args.evidence.trim(), messageId };
       return persistDelivery({ ...row, answer }, 'answer', caller, {},
         `Decision on coordination ${row.id} (${row.workKey}): ${answer.outcome}\n${answer.evidence}\nNo receipt reply needed.`, row.from, messageId, signal);
     }
@@ -354,5 +391,30 @@ export function createCoordination(ctx, table) {
       `Resource release recorded for coordination ${row.id} (${row.workKey}): ${release.evidence}\nResume the previously waiting action after checking actual availability: ${row.wait.nextAction}\nNo receipt reply needed.`,
       waiter, messageId, signal, agent => agent === target && observedWait(agent.session, row.wait));
   }
-  return { execute: (args, exec) => serial(() => execute(args, exec)), close() { closing = true; return tail; } };
+  // [dsh-session-bridge 2026-12-09 -06:00] An answer that never left stays durable
+  // and undelivered; nothing else would ever pick it up unless the sender happened
+  // to call again, which hid the gap. Sweep the stored rows and re-attempt every
+  // undelivered decision whose author session is still live, so the requester
+  // eventually receives it without anyone remembering to retry. Uses the same
+  // serial owner and the same messageId, so a retry can never double-deliver;
+  // unknown outcomes are excluded by answerRetryable and are never replayed.
+  async function sweepAnswers() {
+    if (closing) return { retried: 0 };
+    let retried = 0;
+    for (const [, row] of table.entries()) {
+      if (closing) break;
+      if (row.kind !== 'request' || !answerRetryable(row.answer)) continue;
+      const author = ctx.agents.get(row.to);
+      if (!author || ctx.agents.get(author.id) !== author) continue;
+      const args = { action: 'answer', coordinationId: row.id };
+      const result = await serial(() => execute(args, { agent: author }));
+      if (result?.dispatched === true) retried += 1;
+    }
+    return { retried };
+  }
+  return {
+    execute: (args, exec) => serial(() => execute(args, exec)),
+    sweepAnswers,
+    close() { closing = true; return tail; },
+  };
 }
