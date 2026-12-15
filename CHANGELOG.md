@@ -1,3 +1,7 @@
+# 0.9.0-team.7
+
+- **`session_bridge_send` declares explicit `maxLength` bounds and returns distinct over-length refusal reasons.** `nextAction` (`1600`), `evidence` (`1200`), `sessionId` / `sourceSessionId` / `messageId` (`256`), `workKey` (`200`), and `coordinationId` (`64`) now declare `maxLength` in the registered JSON Schema and parameter descriptions while preserving the full typed TypeScript signature in PTC `tools:sdk` assemblies. Over-length arguments return `dispatched: false` with `<field>_too_long` plus `{ field, maxLength, actualLength }` (rendered as `<field> length <actual> exceeds maxLength <max>`) before any storage reservation or dispatch, while missing required fields, self-send refusals, and idempotent no-replay behavior remain unchanged.
+
 # 0.9.0-team.6
 
 - **`session_bridge_send` now describes what it actually does.** The tool description said every recipient must be a live owner and told the model never to resume or unarchive one. In fact an ordinary handoff restores an existing offline recipient and unarchives an archived one before delivering. The description now says so. It also states that requests, answers, release notifications, continuations and strict sends reach only a live, unarchived owner. This wording was in the old team patch (`session-bridge-sender-patch`) and was lost when the fork replaced it. Text only; delivery behaviour is unchanged.

@@ -1,37 +1,44 @@
 import { z } from 'zod';
-import { actions, createCoordination } from './coordination.js';
+import { actions, COORDINATION_MAX_LENGTHS, createCoordination } from './coordination.js';
 import { deliveryFeedbackLines } from './send-delivery.js';
 import { strictSendFeedback } from './strict-send.js';
 
 const small = max => z.string().min(1).max(max);
 const seq = z.number().int().nonnegative();
 const id = z.string().regex(/^[a-f0-9]{64}$/);
-const parties = { id, from: small(256), workKey: small(200) };
+const parties = { id, from: small(COORDINATION_MAX_LENGTHS.sessionId), workKey: small(COORDINATION_MAX_LENGTHS.workKey) };
 const receipt = z.record(z.string(), z.json()).optional();
-const delivery = { messageId: small(256), receipt };
-const nativeSource = z.strictObject({ sessionId: small(256), seq, messageId: small(256), kind: z.enum(['user', 'relay']), senderSessionId: small(256).optional() });
-const citation = z.strictObject({ kind: z.literal('citation'), sessionId: small(256).optional(), seq });
-const work = { ...parties, to: small(256), nextAction: small(1600), open: z.strictObject(delivery),
-  answer: z.strictObject({ ...delivery, outcome: z.enum(['granted', 'declined', 'answered']), evidence: small(1200) }).optional(),
-  wait: z.strictObject({ cursor: seq, nextAction: small(1600) }).nullable().optional(),
-  release: z.strictObject({ ...delivery, messageId: small(256).optional(), evidence: small(1200) }).optional(),
+const delivery = { messageId: small(COORDINATION_MAX_LENGTHS.messageId), receipt };
+const nativeSource = z.strictObject({ sessionId: small(COORDINATION_MAX_LENGTHS.sessionId), seq, messageId: small(COORDINATION_MAX_LENGTHS.messageId), kind: z.enum(['user', 'relay']), senderSessionId: small(COORDINATION_MAX_LENGTHS.sessionId).optional() });
+const citation = z.strictObject({ kind: z.literal('citation'), sessionId: small(COORDINATION_MAX_LENGTHS.sourceSessionId).optional(), seq });
+const work = { ...parties, to: small(COORDINATION_MAX_LENGTHS.sessionId), nextAction: small(COORDINATION_MAX_LENGTHS.nextAction), open: z.strictObject(delivery),
+  answer: z.strictObject({ ...delivery, outcome: z.enum(['granted', 'declined', 'answered']), evidence: small(COORDINATION_MAX_LENGTHS.evidence) }).optional(),
+  wait: z.strictObject({ cursor: seq, nextAction: small(COORDINATION_MAX_LENGTHS.nextAction) }).nullable().optional(),
+  release: z.strictObject({ ...delivery, messageId: small(COORDINATION_MAX_LENGTHS.messageId).optional(), evidence: small(COORDINATION_MAX_LENGTHS.evidence) }).optional(),
 };
 
-// [dsh-session-bridge 2026-12-08 -06:00] The fork's first build returned
-// coordination_storage_unavailable: its v1 decoder refused historical handoffs
-// without source or with a citation, both shapes emitted by handoffCitation.
-// A single invalid record prevents the entire native domain from opening.
-// Match the v1 writer instead of dropping records or inventing provenance:
-// existing message IDs and receipts must still suppress duplicate dispatch.
-// The temporary regression opens both shapes and tests new native-inbox dispatch
-// and dedup; requests and continuations still require committed native provenance.
 export const COORDINATION_DOMAIN = Object.freeze({ name: 'session_bridge_coordination', version: 1, layout: 'per-record', tables: {
   records: { valueSchema: z.union([
-    z.strictObject({ ...parties, kind: z.literal('record'), evidence: small(1200) }),
+    z.strictObject({ ...parties, kind: z.literal('record'), evidence: small(COORDINATION_MAX_LENGTHS.evidence) }),
     z.strictObject({ ...work, kind: z.enum(['request', 'continuation']), source: nativeSource }),
     z.strictObject({ ...work, kind: z.literal('handoff'), source: z.union([nativeSource, citation]).optional() }),
   ]) },
 } });
+
+function renderPtcSendEntry(parameters) {
+  const members = [];
+  for (const [key, prop] of Object.entries(parameters.properties ?? {})) {
+    if (typeof prop.description === 'string' && prop.description.length > 0) {
+      const collapsed = prop.description.replace(/\s+/g, ' ').trim().replaceAll('*/', '*\\/');
+      members.push(`    /** ${collapsed} */`);
+    }
+    const typeText = Array.isArray(prop.enum)
+      ? prop.enum.map(v => JSON.stringify(v)).join(' | ')
+      : (prop.type === 'integer' ? 'number' : prop.type);
+    members.push(`    ${key}?: ${typeText};`);
+  }
+  return `  session_bridge_send: {\n${members.join('\n')}\n  } & Record<string, JsonValue>;`;
+}
 
 const storageCodes = new Set(['already-open', 'backend-not-found', 'facet-unsupported', 'version-mismatch', 'malformed-medium', 'invalid-record', 'unknown-state', 'EACCES', 'EPERM', 'EROFS', 'ENOSPC']);
 const unavailable = (storageCode) => ({ accepted: false, dispatched: false, reason: 'coordination_storage_unavailable', storageCode });
@@ -111,33 +118,48 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
   // (offline restore, live+unarchived rule for request/answer/release/strict/
   // continuation); text only, no behaviour change. Verified by a temporary check
   // that fails on e7c3d99 and passes here (description, params, render lines).
-  ctx.tools.register(defineTool({
+  // [dsh-session-bridge 2026-12-15 -06:00] Symptom: inspecting session_bridge_send
+  // exposed no maxLength bounds, so callers sent >1600-char nextAction payloads on
+  // their first handoff and received generic exact_recipient_work_and_action_required
+  // (observed on Turn 9 events 3073/3078). Why: @deepseek-ai/dsh-tools defineTool()
+  // rejects maxLength in its author-DSL compiler, and PtcExecutor's tools:sdk
+  // renderer degrades raw schemas containing maxLength to `unknown`. Choice: compile
+  // base type/enum validation through defineTool() first (so over-length inputs reach
+  // coordination.js and return structured <field>_too_long with dispatched:false
+  // instead of throwing ToolArgsError), project COORDINATION_MAX_LENGTHS onto the
+  // registered JSON Schema properties and descriptions, and restore the full typed
+  // TypeScript entry in system-prompt/assemble when PTC renders `unknown`.
+  const base = defineTool({
     name: 'session_bridge_send',
-    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact owner; use a stable workKey for this occurrence. Hand off only work already authorized. A request (citing your committed native input), answer, release notification, continuation or strict send (expectedSeq) reaches only a live, unarchived owner and is otherwise refused. An ordinary handoff may cite the original source; it restores its existing offline recipient and unarchives it if needed (it never creates a session), and wakes normal work without rearming any Goal. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. Do not retry an uncertain send or switch routes to recover one. Native user sends are separate.'),
+    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact owner; use a stable workKey for this occurrence. Hand off only work already authorized. A request (citing your committed native input), answer, release notification, continuation or strict send (expectedSeq) reaches only a live, unarchived owner and is otherwise refused. An ordinary handoff may cite the original source; it restores its existing offline recipient and unarchives it if needed (it never creates a session), and wakes normal work without rearming any Goal. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. Do not retry an uncertain send or switch routes to recover one. Native user sends are separate. Enforced maxLength limits (UTF-16 code units): nextAction <= 1600, evidence <= 1200, sessionId / sourceSessionId / messageId <= 256, workKey <= 200, coordinationId <= 64.'),
     parameters: {
       action: { type: 'string', enum: actions, description: 'request / handoff opens work; answer settles an open request; wait_release / unwait_release changes only your own release wait; release or record saves facts; read is passive. continuation is for a guarded existing-assignment consumer.' },
-      sessionId: { type: 'string', description: 'Exact owner for request/handoff/continuation. Requests, continuations and strict sends need it live and unarchived; only an ordinary handoff restores an existing offline recipient or unarchives an archived one. For an existing record the other participant is derived, not supplied.' },
+      sessionId: { type: 'string', description: 'Exact owner for request/handoff/continuation (max 256 chars). Requests, continuations and strict sends need it live and unarchived; only an ordinary handoff restores an existing offline recipient or unarchives an archived one. For an existing record the other participant is derived, not supplied.' },
       message: { type: 'string', description: 'Legacy argument; does not cause a send. Use the coordination operation or native human input instead.' },
       sourceSeq: { type: 'integer', description: 'Ordinary handoff: optional event number in the original work session, for citation only. Request or strict handoff: exact committed sender-local input. Continuation: exact committed input in the receiving session.' },
-      sourceSessionId: { type: 'string', description: 'Optional original work session for an ordinary handoff citation, paired with sourceSeq. A citation does not grant authority.' },
-      workKey: { type: 'string', description: 'Same stable reference for the same real work/resource occurrence; do not mint another to repeat a send. Required to open work or keep a record.' },
-      nextAction: { type: 'string', description: 'Only the concrete action the recipient needs now. For wait_release, YOUR blocked next action once the exact resource is available.' },
-      coordinationId: { type: 'string', description: 'Exact ID of the previously recorded request or handoff. For answer, wait_release, unwait_release, release and read only.' },
+      sourceSessionId: { type: 'string', description: 'Optional original work session for an ordinary handoff citation, paired with sourceSeq (max 256 chars). A citation does not grant authority.' },
+      workKey: { type: 'string', description: 'Same stable reference for the same real work/resource occurrence; do not mint another to repeat a send. Required to open work or keep a record (max 200 chars).' },
+      nextAction: { type: 'string', description: 'Only the concrete action the recipient needs now (max 1600 chars). For wait_release, YOUR blocked next action once the exact resource is available (max 1600 chars).' },
+      coordinationId: { type: 'string', description: 'Exact ID of the previously recorded request or handoff (max 64 chars). For answer, wait_release, unwait_release, release and read only.' },
       outcome: { type: 'string', enum: ['granted', 'declined', 'answered'], description: 'Material decision for an open request, not a receipt.' },
-      evidence: { type: 'string', description: 'Minimal decision, release observation or local fact and its checkable reference. For answer, release or record.' },
+      evidence: { type: 'string', description: 'Minimal decision, release observation or local fact and its checkable reference (max 1200 chars). For answer, release or record.' },
       mode: { type: 'string', enum: ['steer', 'queue'], description: 'steer (default) delivers at the next step boundary without stopping work; queue deliberately schedules a later turn. For opening work only.' },
       expectedSeq: { type: 'integer', description: 'Strict send: exact last committed target event, with messageId. Live idle, unchanged and unarchived only, with no pending input/open turn.' },
-      messageId: { type: 'string', description: 'Strict send: stable paired ID for exact reconciliation. On an ordinary handoff, an optional stable ID for exact readback without a cursor (not a fence). Never change it in order to resend.' },
+      messageId: { type: 'string', description: 'Strict send: stable paired ID for exact reconciliation (max 256 chars). On an ordinary handoff, an optional stable ID for exact readback without a cursor (not a fence, max 256 chars). Never change it in order to resend.' },
       waitForReply: { type: 'boolean', description: 'Only false or omitted. Open a request for an actual decision; do not wait for a courtesy reply.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
       render(_args, value) {
         const delivered = value.dispatched === true && value.accepted === true && !value.duplicate;
+        const lengthDetail = typeof value.field === 'string' && Number.isInteger(value.maxLength) && Number.isInteger(value.actualLength)
+          ? [`${value.field} length ${value.actualLength} exceeds maxLength ${value.maxLength}`]
+          : [];
         const lines = value.record ? [JSON.stringify(value.record)]
           : delivered ? [`sent to ${value.sessionId}`, ...deliveryFeedbackLines(value)]
             : ['Coordination state (no new confirmed dispatch).', `dispatched: ${value.dispatched}`,
-              ...(value.reason ? [value.reason] : []), ...(value.storageCode ? [`storage: ${value.storageCode}`] : []),
+              ...(value.reason ? [value.reason] : []), ...lengthDetail,
+              ...(value.storageCode ? [`storage: ${value.storageCode}`] : []),
               ...(value.strict ? strictSendFeedback(value) : [])];
         if (delivered && value.unarchived) lines.push('The recipient was unarchived before dispatch.');
         if (value.targetPreparation === 'unknown_do_not_resend') lines.push('Recipient preparation outcome is unknown; reconcile before acting. Do not resend.');
@@ -156,5 +178,28 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
       if (!result.owner) return unavailable(result.error);
       return result.owner.execute(args, exec);
     },
-  }));
+  });
+  const parameters = {
+    ...base.parameters,
+    properties: Object.fromEntries(Object.entries(base.parameters.properties).map(([key, prop]) => [
+      key,
+      Object.hasOwn(COORDINATION_MAX_LENGTHS, key) ? { ...prop, maxLength: COORDINATION_MAX_LENGTHS[key] } : prop,
+    ])),
+  };
+  ctx.tools.register({ ...base, parameters });
+  if (typeof ctx.on === 'function') {
+    const ptcEntry = renderPtcSendEntry(base.parameters);
+    ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+      const result = await next();
+      if (!Array.isArray(result?.sections) || !result.sections.some(s => s?.name === 'tools:sdk' && typeof s.text === 'string' && s.text.includes('  session_bridge_send: unknown;'))) {
+        return result;
+      }
+      return {
+        ...result,
+        sections: result.sections.map(section => section?.name === 'tools:sdk' && typeof section.text === 'string'
+          ? { ...section, text: section.text.replace('  session_bridge_send: unknown;', () => ptcEntry) }
+          : section),
+      };
+    });
+  }
 }

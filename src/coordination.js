@@ -15,16 +15,63 @@ import { agentMessageWithSender } from './sender-attribution.js';
 import { deliveryTargetOf, requestedModeOf } from './send-delivery.js';
 import { strictSend, strictSendRequested } from './strict-send.js';
 
-const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+// [dsh-session-bridge 2026-12-15 -06:00] Symptom: calling session_bridge_send
+// (action=handoff) with nextAction > 1600 UTF-16 code units returned
+// dispatched:false / exact_recipient_work_and_action_required even after the
+// caller inspected the full tool schema. Evidence: Turn 9 tool-call events
+// 3073/3078 in an observed handoff turn — COORDINATION_DOMAIN v1 and execute()
+// enforce nextAction<=1600, workKey<=200, sessionId/sourceSessionId/messageId<=256,
+// evidence<=1200 and coordinationId<=64, while the tool schema omitted maxLength
+// and collapsed over-length strings into missing-field refusal codes. Why:
+// callers could neither size payloads upfront nor tell an over-length field
+// apart from a missing required argument or self-send. Choice: export single
+// authority COORDINATION_MAX_LENGTHS, preserve missing-field / self-send /
+// idempotent no-replay boundaries first, and return structured <field>_too_long
+// ({ field, maxLength, actualLength }) before any storage reservation or send.
+// Verified by temporary impact-surface regressions (src + built lib/index.js),
+// pnpm typecheck/build/smoke and strict check-dsh-compat on Windows x64 (pure JS).
+export const COORDINATION_MAX_LENGTHS = Object.freeze({
+  sessionId: 256,
+  sourceSessionId: 256,
+  workKey: 200,
+  nextAction: 1600,
+  coordinationId: 64,
+  evidence: 1200,
+  messageId: 256,
+});
+const FIELD_TOO_LONG_REASONS = Object.freeze({
+  sessionId: 'session_id_too_long',
+  sourceSessionId: 'source_session_id_too_long',
+  workKey: 'work_key_too_long',
+  nextAction: 'next_action_too_long',
+  coordinationId: 'coordination_id_too_long',
+  evidence: 'evidence_too_long',
+  messageId: 'message_id_too_long',
+});
+const nonEmptyText = value => typeof value === 'string' && value.trim().length > 0;
+const text = (value, max) => nonEmptyText(value) && value.length <= max;
 const idFor = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const noSend = reason => ({ accepted: false, dispatched: false, reason });
+const fieldTooLong = (field, value) => ({
+  ...noSend(FIELD_TOO_LONG_REASONS[field]),
+  field,
+  maxLength: COORDINATION_MAX_LENGTHS[field],
+  actualLength: value.length,
+});
+function firstTooLong(args, fields) {
+  for (const field of fields) {
+    const value = args[field];
+    if (typeof value === 'string' && value.length > COORDINATION_MAX_LENGTHS[field]) return fieldTooLong(field, value);
+  }
+  return null;
+}
 const visible = (record, id) => record && (record.from === id || record.to === id);
 export const actions = ['request', 'handoff', 'answer', 'wait_release', 'unwait_release', 'release', 'record', 'read', 'continuation'];
 
 // With no cursor, a handoff message ID correlates readback; it is not a fence.
 function strictCoordination(args) {
   if (args.action === 'handoff' && !Object.hasOwn(args, 'expectedSeq')) {
-    if (Object.hasOwn(args, 'messageId') && (!text(args.messageId, 256) || /[\s\p{Cc}\p{Cf}]/u.test(args.messageId))) throw new Error('invalid handoff messageId');
+    if (Object.hasOwn(args, 'messageId') && (!text(args.messageId, COORDINATION_MAX_LENGTHS.messageId) || /[\s\p{Cc}\p{Cf}]/u.test(args.messageId))) throw new Error('invalid handoff messageId');
     return false;
   }
   return strictSendRequested(args);
@@ -33,9 +80,9 @@ function strictCoordination(args) {
 export function workInput(session, seq) {
   if (!Number.isSafeInteger(seq) || seq < 0 || session?.isOwnSeq?.(seq) !== true) return null;
   const event = session.eventAt?.(seq), message = event?.data, source = message?.source;
-  if (event?.type !== 'user/message' || event.surfaceOp !== 'append' || message.role !== 'user' || !text(message.id, 256)) return null;
+  if (event?.type !== 'user/message' || event.surfaceOp !== 'append' || message.role !== 'user' || !text(message.id, COORDINATION_MAX_LENGTHS.messageId)) return null;
   if (source?.kind === 'user') return { sessionId: session.id, seq, messageId: message.id, kind: 'user' };
-  if (source?.kind === 'agent-message' && source.form === 'relay' && text(source.senderSessionId, 256)) {
+  if (source?.kind === 'agent-message' && source.form === 'relay' && text(source.senderSessionId, COORDINATION_MAX_LENGTHS.sessionId)) {
     return { sessionId: session.id, seq, messageId: message.id, kind: 'relay', senderSessionId: source.senderSessionId };
   }
   return null;
@@ -106,7 +153,7 @@ function observedWait(session, wait) {
 function handoffCitation(args) {
   if (!Number.isSafeInteger(args.sourceSeq) || args.sourceSeq < 0) return null;
   const id = args.sourceSessionId;
-  const sessionId = text(id, 256) && !/[\s\p{Cc}\p{Cf}]/u.test(id) ? id : null;
+  const sessionId = text(id, COORDINATION_MAX_LENGTHS.sourceSessionId) && !/[\s\p{Cc}\p{Cf}]/u.test(id) ? id : null;
   return { kind: 'citation', seq: args.sourceSeq, ...(sessionId ? { sessionId } : {}) };
 }
 
@@ -303,16 +350,19 @@ export function createCoordination(ctx, table) {
 
   async function execute(args, exec) {
     const caller = exec.agent, signal = exec.signal;
-    if (closing || signal?.aborted || !caller || !text(caller.id, 256) || ctx.agents.get(caller.id) !== caller) return noSend('caller_stopped');
+    if (closing || signal?.aborted || !caller || !text(caller.id, COORDINATION_MAX_LENGTHS.sessionId) || ctx.agents.get(caller.id) !== caller) return noSend('caller_stopped');
     const action = args.action;
     if (!actions.includes(action)) return noSend('no_coordination_operation');
     if (action === 'read') {
-      if (!text(args.coordinationId, 64)) return noSend('exact_coordination_id_required');
+      if (!nonEmptyText(args.coordinationId)) return noSend('exact_coordination_id_required');
+      if (args.coordinationId.length > COORDINATION_MAX_LENGTHS.coordinationId) return fieldTooLong('coordinationId', args.coordinationId);
       const row = table.get(args.coordinationId);
       return visible(row, caller.id) ? { dispatched: false, record: row } : noSend('no_participant_record');
     }
     if (action === 'record') {
-      if (!text(args.workKey, 200) || !text(args.evidence, 1200)) return noSend('work_ref_and_fact_required');
+      if (!nonEmptyText(args.workKey) || !nonEmptyText(args.evidence)) return noSend('work_ref_and_fact_required');
+      const over = firstTooLong(args, ['workKey', 'evidence']);
+      if (over) return over;
       const id = idFor(['record', caller.id, args.workKey.trim()]);
       const old = table.get(id);
       if (old) return { ...noSend('already_recorded'), recorded: true, coordinationId: id };
@@ -320,7 +370,10 @@ export function createCoordination(ctx, table) {
       return { dispatched: false, recorded: true, coordinationId: id };
     }
     if (action === 'request' || action === 'handoff' || action === 'continuation') {
-      if (!text(args.sessionId, 256) || caller.id === args.sessionId || !text(args.nextAction, 1600) || !text(args.workKey, 200)) return noSend('exact_recipient_work_and_action_required');
+      if (!nonEmptyText(args.sessionId) || caller.id === args.sessionId || !nonEmptyText(args.nextAction) || !nonEmptyText(args.workKey)) return noSend('exact_recipient_work_and_action_required');
+      const over = firstTooLong(args, ['sessionId', 'workKey', 'nextAction', 'sourceSessionId',
+        ...(action === 'handoff' || Object.hasOwn(args, 'expectedSeq') ? ['messageId'] : [])]);
+      if (over) return over;
       const strict = strictCoordination(args);
       if (action === 'continuation' && !strict) return noSend('exact_continuation_fence_required');
       const ordinaryHandoff = action === 'handoff' && !strict;
@@ -347,7 +400,8 @@ export function createCoordination(ctx, table) {
         : { id, kind: action, from: caller.id, to: args.sessionId, ...(source ? { source } : {}), workKey, nextAction: args.nextAction.trim(), open: { messageId } };
       return persistDelivery(row, 'open', caller, args, openingText(row), row.to, messageId, signal);
     }
-    if (!text(args.coordinationId, 64)) return noSend('exact_coordination_id_required');
+    if (!nonEmptyText(args.coordinationId)) return noSend('exact_coordination_id_required');
+    if (args.coordinationId.length > COORDINATION_MAX_LENGTHS.coordinationId) return fieldTooLong('coordinationId', args.coordinationId);
     const row = table.get(args.coordinationId);
     if (!visible(row, caller.id) || !['request', 'handoff'].includes(row.kind)) return noSend('no_participant_record');
     if (row.open.receipt?.accepted !== true) return noSend('opening_delivery_unconfirmed');
@@ -358,7 +412,8 @@ export function createCoordination(ctx, table) {
       // still dedups) instead of being reported as an already-sent decision.
       if (row.answer && answerSettled(row.answer)) return priorResult(row, row.answer);
       if (!row.answer || !answerRetryable(row.answer)) {
-        if (!['granted', 'declined', 'answered'].includes(args.outcome) || !text(args.evidence, 1200)) return noSend('decision_and_fact_required');
+        if (!['granted', 'declined', 'answered'].includes(args.outcome) || !nonEmptyText(args.evidence)) return noSend('decision_and_fact_required');
+        if (args.evidence.length > COORDINATION_MAX_LENGTHS.evidence) return fieldTooLong('evidence', args.evidence);
       }
       const messageId = `answer-${row.id}`;
       const answer = row.answer && answerRetryable(row.answer)
@@ -373,12 +428,16 @@ export function createCoordination(ctx, table) {
     const waiter = row.kind === 'request' ? row.to : row.from;
     if (action === 'wait_release' || action === 'unwait_release') {
       if (caller.id !== waiter || row.release) return noSend('not_waiter_or_already_released');
-      if (action === 'wait_release' && !text(args.nextAction, 1600)) return noSend('blocked_next_action_required');
+      if (action === 'wait_release') {
+        if (!nonEmptyText(args.nextAction)) return noSend('blocked_next_action_required');
+        if (args.nextAction.length > COORDINATION_MAX_LENGTHS.nextAction) return fieldTooLong('nextAction', args.nextAction);
+      }
       if (action === 'wait_release' && row.wait) return { dispatched: false, recorded: true, coordinationId: row.id };
       await table.put(row.id, { ...row, wait: action === 'wait_release' ? { cursor: caller.session.seq, nextAction: args.nextAction.trim() } : null });
       return { dispatched: false, recorded: true, coordinationId: row.id };
     }
-    if (caller.id !== holder || !text(args.evidence, 1200) || (row.kind === 'request' && row.answer?.outcome !== 'granted')) return noSend('release_requires_exact_holder_and_fact');
+    if (caller.id !== holder || !nonEmptyText(args.evidence) || (row.kind === 'request' && row.answer?.outcome !== 'granted')) return noSend('release_requires_exact_holder_and_fact');
+    if (args.evidence.length > COORDINATION_MAX_LENGTHS.evidence) return fieldTooLong('evidence', args.evidence);
     if (row.release) return { ...priorResult(row, row.release), recorded: true };
     const release = { evidence: args.evidence.trim() };
     const target = ctx.agents.get(waiter);
