@@ -1,3 +1,7 @@
+# 0.9.0-team.9
+
+- **`session_bridge_send` explains and checks the conditional `sourceSeq` requirement before sending.** Requests and strict handoffs cite committed native input from the sender session; guarded continuations cite input from the receiving session. Missing, invalid or foreign sources return `native_work_input_required` with `dispatched: false` and separate recovery guidance. Ordinary handoff citations are still optional. A dispatched or uncertain operation must not be replayed.
+
 # 0.9.0-team.8
 
 - **`session_bridge_create` rejects a `workspaceId` and `cwd` that belong to different registered workspaces** before creating a session or dispatching its first task. Both forms use the same registered root, deepest enclosing workspace, and linked-worktree ownership resolution. An unowned task copy can still be explicitly grouped.
