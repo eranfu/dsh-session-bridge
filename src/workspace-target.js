@@ -24,11 +24,11 @@
  * unobserved Host/platform combinations remain candidates.
  */
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 
 function inside(parent, child) {
   const path = relative(parent, child);
-  return path === '' || (!path.startsWith('..') && !isAbsolute(path));
+  return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
 }
 
 function fullyQualified(path) {
@@ -85,9 +85,23 @@ async function gitMainCheckout(dir) {
   return undefined;
 }
 
-function workspaces(ctx) {
-  const registry = ctx?.workspaceRegistry;
-  return typeof registry?.list === 'function' ? registry.list() : [];
+// [dsh-session-bridge 2026-12-21 -06:00] The packaged create handler accepted a
+// foreign registered cwd with an explicit id and created, attached and prompted
+// it (Windows native tools.register + synthetic session owners). Share the
+// cwd-only ownership order so explicit grouping cannot bypass it; keep the
+// existing choice for copies with no registered owner. No new host API.
+async function workspaceOwner(ctx, dir) {
+  const rows = ctx.workspaceRegistry.list();
+  const exact = rows.find(row => row.path === dir);
+  if (exact !== undefined) return { owner: exact, via: 'workspace-root' };
+  let owner;
+  for (const row of rows) {
+    if (typeof row?.path === 'string' && inside(row.path, dir) && (owner === undefined || row.path.length > owner.path.length)) owner = row;
+  }
+  if (owner !== undefined) return { owner, via: 'subdirectory' };
+  const main = await gitMainCheckout(dir);
+  owner = main === undefined ? undefined : rows.find(row => row.path === main);
+  return owner === undefined ? undefined : { owner, via: 'git-worktree' };
 }
 
 /**
@@ -104,7 +118,13 @@ export async function planBridgeTarget(ctx, { workspaceId, cwd, caller } = {}) {
     const workspace = ctx.workspaceRegistry.get(id);
     if (workspace === undefined) throw new Error('workspace not found: ' + id);
     const dir = await existingDirectory(requested);
-    if (dir === workspace.path) return undefined;
+    if (dir === workspace.path) return { headerCwd: workspace.path };
+    const matched = await workspaceOwner(ctx, dir);
+    if (matched !== undefined && String(matched.owner.id) !== String(workspace.id)) {
+      throw new Error('session_bridge_create: cwd ' + JSON.stringify(dir) + ' belongs to workspace '
+        + JSON.stringify(String(matched.owner.id)) + ', not requested workspace ' + JSON.stringify(id)
+        + '. Use the owning workspaceId or omit workspaceId. No session was created.');
+    }
     if (service === undefined) {
       throw new Error('session_bridge_create: this DSH has no working-directory service, so a session cannot be grouped in workspace '
         + id + ' while working in ' + JSON.stringify(dir) + '; pass workspaceId alone (workspace root) or cwd alone (ungrouped). No session was created.');
@@ -123,19 +143,10 @@ export async function planBridgeTarget(ctx, { workspaceId, cwd, caller } = {}) {
     if (requested !== '') throw error;
     return undefined;
   }
-  const rows = workspaces(ctx);
-  if (rows.some(row => row.path === dir)) return { headerCwd: dir };
-  let owner;
-  for (const row of rows) {
-    if (typeof row?.path === 'string' && inside(row.path, dir) && (owner === undefined || row.path.length > owner.path.length)) owner = row;
-  }
-  let via = 'subdirectory';
-  if (owner === undefined) {
-    const main = await gitMainCheckout(dir);
-    owner = main === undefined ? undefined : rows.find(row => row.path === main);
-    via = 'git-worktree';
-  }
-  if (owner === undefined) return undefined;
+  const matched = await workspaceOwner(ctx, dir);
+  if (matched === undefined) return undefined;
+  const { owner, via } = matched;
+  if (via === 'workspace-root') return { headerCwd: owner.path };
   return { headerCwd: owner.path, workspaceId: String(owner.id), workingDirectory: dir, via };
 }
 

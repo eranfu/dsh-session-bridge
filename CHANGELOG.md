@@ -1,3 +1,7 @@
+# 0.9.0-team.8
+
+- **`session_bridge_create` rejects a `workspaceId` and `cwd` that belong to different registered workspaces** before creating a session or dispatching its first task. Both forms use the same registered root, deepest enclosing workspace, and linked-worktree ownership resolution. An unowned task copy can still be explicitly grouped.
+
 # 0.9.0-team.7
 
 - **`session_bridge_send` declares explicit `maxLength` bounds and returns distinct over-length refusal reasons.** `nextAction` (`1600`), `evidence` (`1200`), `sessionId` / `sourceSessionId` / `messageId` (`256`), `workKey` (`200`), and `coordinationId` (`64`) now declare `maxLength` in the registered JSON Schema and parameter descriptions while preserving the full typed TypeScript signature in PTC `tools:sdk` assemblies. Over-length arguments return `dispatched: false` with `<field>_too_long` plus `{ field, maxLength, actualLength }` (rendered as `<field> length <actual> exceeds maxLength <max>`) before any storage reservation or dispatch, while missing required fields, self-send refusals, and idempotent no-replay behavior remain unchanged.

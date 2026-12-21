@@ -16,7 +16,7 @@
 ## 功能
 
 - **创建真实 DSH 会话。** `session_bridge_create` 在当前工作区创建新的主会话（顶层 UI 会话），
-  传 `workspaceId` / `cwd` 则跨工作区；可选发送首条 prompt 并阻塞等待首条回复。`provider` / `model`
+  传 `workspaceId` / `cwd` 则跨工作区；两者同时传入时，若目录归属另一已注册工作区，创建与首条任务投递都会被拒绝。未被工作区认领的任务副本仍可显式分组。可选发送首条 prompt 并阻塞等待首条回复。`provider` / `model`
   必须由创建者指定，模型提供 effort 档位时 `reasoningEffort` 也必填；不继承、不用默认值，缺失或不支持时在创建前拒绝。异步创建（不带 `waitForReply`）会返回 `sinceSeq` 锚点，
   之后可用它精确地 `session_bridge_wait` 取回首条回复。
 - **向任意会话发消息。** `session_bridge_send` 追加一轮（`mode=queue`）或向运行中的步骤注入
