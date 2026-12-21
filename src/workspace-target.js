@@ -85,11 +85,11 @@ async function gitMainCheckout(dir) {
   return undefined;
 }
 
-// [dsh-session-bridge 2026-12-21 -06:00] The packaged create handler accepted a
-// foreign registered cwd with an explicit id and created, attached and prompted
-// it (Windows native tools.register + synthetic session owners). Share the
-// cwd-only ownership order so explicit grouping cannot bypass it; keep the
-// existing choice for copies with no registered owner. No new host API.
+// [dsh-session-bridge 2026-12-21 -06:00] The installed team.9 tool refused
+// group A with a working directory registered under B. Grouping is a choice,
+// not a path constraint: infer only when there is no selected group. Keep the
+// native header for membership and set the directory before submission. Tested
+// with the Windows host and isolated sessions; remote hosts not exercised.
 async function workspaceOwner(ctx, dir) {
   const rows = ctx.workspaceRegistry.list();
   const exact = rows.find(row => row.path === dir);
@@ -109,7 +109,7 @@ async function workspaceOwner(ctx, dir) {
  * previous resolution unchanged; otherwise { headerCwd, workspaceId?,
  * workingDirectory?, via? } where headerCwd is the workspace root to create in.
  */
-export async function planBridgeTarget(ctx, { workspaceId, cwd, caller } = {}) {
+export async function planBridgeTarget(ctx, { workspaceId, cwd, caller, inherited } = {}) {
   const id = typeof workspaceId === 'string' ? workspaceId.trim() : '';
   const requested = typeof cwd === 'string' ? cwd.trim() : '';
   const service = workingDirectoryService(ctx);
@@ -119,12 +119,6 @@ export async function planBridgeTarget(ctx, { workspaceId, cwd, caller } = {}) {
     if (workspace === undefined) throw new Error('workspace not found: ' + id);
     const dir = await existingDirectory(requested);
     if (dir === workspace.path) return { headerCwd: workspace.path };
-    const matched = await workspaceOwner(ctx, dir);
-    if (matched !== undefined && String(matched.owner.id) !== String(workspace.id)) {
-      throw new Error('session_bridge_create: cwd ' + JSON.stringify(dir) + ' belongs to workspace '
-        + JSON.stringify(String(matched.owner.id)) + ', not requested workspace ' + JSON.stringify(id)
-        + '. Use the owning workspaceId or omit workspaceId. No session was created.');
-    }
     if (service === undefined) {
       throw new Error('session_bridge_create: this DSH has no working-directory service, so a session cannot be grouped in workspace '
         + id + ' while working in ' + JSON.stringify(dir) + '; pass workspaceId alone (workspace root) or cwd alone (ungrouped). No session was created.');
@@ -142,6 +136,13 @@ export async function planBridgeTarget(ctx, { workspaceId, cwd, caller } = {}) {
   try { dir = await existingDirectory(source); } catch (error) {
     if (requested !== '') throw error;
     return undefined;
+  }
+  // Preserve the original group on transfer or implicit creation, not on cwd-only calls.
+  if (!requested && inherited?.workspaceId && inherited.initialDirectory === dir) {
+    const group = ctx.workspaceRegistry.get(inherited.workspaceId);
+    if (group && group.path === caller?.header?.cwd) {
+      return { headerCwd: group.path, workspaceId: String(group.id), workingDirectory: dir, via: 'workspace-id' };
+    }
   }
   const matched = await workspaceOwner(ctx, dir);
   if (matched === undefined) return undefined;
@@ -191,8 +192,8 @@ export async function enterBridgeWorkingDirectory(ctx, agent, plan) {
 
 /**
  * Writable-root grants are runtime-only (native contract), so restore them when
- * a bridge-known session is resumed with an effective directory that the same
- * ownership rules map to its own workspace. Other sessions are untouched.
+ * resuming the exact original grant, or an inferred worktree of the same
+ * workspace. Never infer an external grant from an unrelated later cd.
  */
 export function installBridgeWorkspaceGrants(ctx, registry) {
   if (typeof ctx?.on !== 'function') return;
@@ -201,9 +202,17 @@ export function installBridgeWorkspaceGrants(ctx, registry) {
       const service = workingDirectoryService(ctx);
       const session = agent?.session;
       const header = session?.header?.cwd;
-      if (service === undefined || typeof header !== 'string' || await registry.get(agent.id) === undefined) return;
+      if (service === undefined || typeof header !== 'string') return;
+      const record = await registry.get(agent.id);
+      if (!record) return;
       const current = service.get(session);
       if (typeof current !== 'string' || inside(header, current)) return;
+      if (record.initialDirectory === current && record.initialWritableRoot === current
+          && record.cwd === header && record.workspaceId && ctx.workspaceRegistry.get(record.workspaceId)?.path === header
+          && await existingDirectory(current) === current && service.get(session) === current) {
+        grantWritableRoot(ctx, session, current);
+        return;
+      }
       const plan = await planBridgeTarget(ctx, { cwd: current });
       if (plan?.workingDirectory === undefined || plan.headerCwd !== await realpath(header)) return;
       grantWritableRoot(ctx, session, current);

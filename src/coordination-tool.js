@@ -20,8 +20,7 @@ const work = { ...parties, to: small(COORDINATION_MAX_LENGTHS.sessionId), nextAc
 export const COORDINATION_DOMAIN = Object.freeze({ name: 'session_bridge_coordination', version: 1, layout: 'per-record', tables: {
   records: { valueSchema: z.union([
     z.strictObject({ ...parties, kind: z.literal('record'), evidence: small(COORDINATION_MAX_LENGTHS.evidence) }),
-    z.strictObject({ ...work, kind: z.enum(['request', 'continuation']), source: nativeSource }),
-    z.strictObject({ ...work, kind: z.literal('handoff'), source: z.union([nativeSource, citation]).optional() }),
+    z.strictObject({ ...work, kind: z.enum(['request', 'continuation', 'handoff']), source: z.union([nativeSource, citation]).optional() }),
   ]) },
 } });
 
@@ -129,20 +128,15 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
   // instead of throwing ToolArgsError), project COORDINATION_MAX_LENGTHS onto the
   // registered JSON Schema properties and descriptions, and restore the full typed
   // TypeScript entry in system-prompt/assemble when PTC renders `unknown`.
-  // [dsh-session-bridge 2026-12-21 -06:00] The mounted tool accepted missing
-  // sourceSeq as input, then returned a generic refusal. The rc.5 defineTool
-  // parameter DSL compiles a flat object and lacks action-dependent required
-  // fields. Retain the typed PTC object and enforce the condition at the owner
-  // before any writes; project the same rule here so callers see it in advance.
   const base = defineTool({
     name: 'session_bridge_send',
-    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact owner; use a stable workKey for this occurrence. Hand off only work already authorized. Before calling: sourceSeq is required for request and strict handoff (handoff with expectedSeq and messageId); use the exact committed native input in the sender session. A continuation requires sourceSeq from the receiving session plus expectedSeq and messageId. Event numbers are session-local; do not guess them. A request, answer, release notification, continuation or strict send reaches only a live, unarchived owner and is otherwise refused. An ordinary handoff may cite the original source; it restores its existing offline recipient and unarchives it if needed (it never creates a session), and wakes normal work without rearming any Goal. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. dispatched:false is not a successful send. Never retry an uncertain send or switch routes to recover one. Native user sends are separate. Enforced maxLength limits (UTF-16 code units): nextAction <= 1600, evidence <= 1200, sessionId / sourceSessionId / messageId <= 256, workKey <= 200, coordinationId <= 64.'),
+    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact owner; use a stable workKey for this occurrence. Hand off only work already authorized. Source citations are optional for all actions; omit them rather than searching history or guessing. A citation never grants authority. Strict sends, including continuation, still use expectedSeq and messageId together. A request, answer, release notification, continuation or strict send reaches only a live, unarchived owner and is otherwise refused. An ordinary handoff may cite the original source; it restores its existing offline recipient and unarchives it if needed (it never creates a session), and wakes normal work without rearming any Goal. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. dispatched:false is not a successful send. Never retry an uncertain send or switch routes to recover one. Native user sends are separate. Enforced maxLength limits (UTF-16 code units): nextAction <= 1600, evidence <= 1200, sessionId / sourceSessionId / messageId <= 256, workKey <= 200, coordinationId <= 64.'),
     parameters: {
-      action: { type: 'string', enum: actions, description: 'request and strict handoff require sourceSeq from the sender; continuation requires sourceSeq from the receiver and the strict fence. Ordinary handoff permits an optional citation. answer settles an open request; wait_release / unwait_release changes only your own wait; release or record saves facts; read is passive.' },
+      action: { type: 'string', enum: actions, description: 'request asks for a decision; handoff transfers authorized work; continuation resumes an assignment with expectedSeq and messageId. Source references are optional. answer settles an open request; wait_release / unwait_release changes only your own wait; release or record saves facts; read is passive.' },
       sessionId: { type: 'string', description: 'Exact owner for request/handoff/continuation (max 256 chars). Requests, continuations and strict sends need it live and unarchived; only an ordinary handoff restores an existing offline recipient or unarchives an archived one. For an existing record the other participant is derived, not supplied.' },
       message: { type: 'string', description: 'Legacy argument; does not cause a send. Use the coordination operation or native human input instead.' },
-      sourceSeq: { type: 'integer', description: 'Required for request or strict handoff: exact committed native user input or relay in the sender session. Required for continuation: exact committed native user input or relay in the receiving session. Ordinary handoff: optional original-session citation only. Never substitute the target cursor.' },
-      sourceSessionId: { type: 'string', description: 'Optional original work session for an ordinary handoff citation (max 256 chars); a citation does not grant authority. Omit for request, strict handoff or continuation; if passed there it must match the required source session.' },
+      sourceSeq: { type: 'integer', description: 'Optional event number for traceability only. Omit if unknown. Not the current target cursor (expectedSeq).' },
+      sourceSessionId: { type: 'string', description: 'Optional original work session for sourceSeq (max 256 chars). Citations are not authorization.' },
       workKey: { type: 'string', description: 'Same stable reference for the same real work/resource occurrence; do not mint another to repeat a send. Required to open work or keep a record (max 200 chars).' },
       nextAction: { type: 'string', description: 'Only the concrete action the recipient needs now (max 1600 chars). For wait_release, YOUR blocked next action once the exact resource is available (max 1600 chars).' },
       coordinationId: { type: 'string', description: 'Exact ID of the previously recorded request or handoff (max 64 chars). For answer, wait_release, unwait_release, release and read only.' },
@@ -164,7 +158,6 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
           : delivered ? [`sent to ${value.sessionId}`, ...deliveryFeedbackLines(value)]
             : ['Coordination state (no new confirmed dispatch).', `dispatched: ${value.dispatched}`,
               ...(value.reason ? [value.reason] : []), ...lengthDetail,
-               ...(typeof value.guidance === 'string' ? [value.guidance] : []),
               ...(value.storageCode ? [`storage: ${value.storageCode}`] : []),
               ...(value.strict ? strictSendFeedback(value) : [])];
         if (delivered && value.unarchived) lines.push('The recipient was unarchived before dispatch.');

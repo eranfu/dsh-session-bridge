@@ -692,10 +692,15 @@ export class SessionMonitor {
       }
     }
 
+    // [dsh-session-bridge 2026-12-21 -06:00] The isolated transfer prompt
+    // reported group A's header while the successor worked in B. Use the
+    // native effective path and never cancel the original on withheld input.
+    // The Windows fixture covers a nested target and a denied directory.
+    const directories = this.ctx.get?.('workingDirectory') as { get(session: unknown): string } | undefined
     const context = extractTaskContext(sessionEvents(agent.session))
     const handoff = buildHandoffPrompt({
       sessionId: oldId,
-      cwd: agent.session.header.cwd ?? '',
+      cwd: directories?.get?.(agent.session) ?? agent.session.header.cwd ?? '',
       reason,
       context,
       descendants,
@@ -725,6 +730,13 @@ export class SessionMonitor {
       this.log(entry, 'LOOP-TRANSFER-FAILED from=' + oldId + ' error=' + String(error))
       // 返回 true = 本 tick 已处理：失败后若继续往下走会撞上 stall 分支，对一个正在
       // 循环的会话再 steer 催办只会把它推得更深；下一个 tick 再按节流重试转移。
+      return true
+    }
+
+    if (created.workingDirectoryError) {
+      entry.lastNote = created.workingDirectoryError
+      this.log(entry, 'LOOP-TRANSFER-WITHHELD to=' + created.sessionId + ' error=' + entry.lastNote)
+      this.stop(oldId) // The empty successor already exists. Do not create another.
       return true
     }
 

@@ -88,22 +88,6 @@ export function workInput(session, seq) {
   return null;
 }
 
-// [dsh-session-bridge 2026-12-21 -06:00] A missing sourceSeq reached the
-// mounted native send handler and returned only native_work_input_required
-// (zero writes/sends in the Windows x64 fixture). Keep that stable no-send
-// reason, but tell the caller which native session to inspect. Never treat a
-// foreign sourceSessionId or a coincident sequence number as proof of origin.
-// The same fixture exercises sender/receiver and accepted ordinary handoffs.
-function missingWorkInput(action, sourceIssue) {
-  const scope = action === 'continuation' ? 'receiving session' : 'sender session';
-  const actionText = action === 'handoff' ? 'strict handoff' : action;
-  const issue = sourceIssue === 'missing' ? 'sourceSeq is required'
-    : sourceIssue === 'wrong_session' ? 'sourceSessionId does not match the required session'
-      : 'sourceSeq does not identify a committed native input';
-  return { ...noSend('native_work_input_required'), sourceIssue,
-    guidance: `${actionText}: ${issue}. Use the exact sequence of the relevant committed native user input or relay in the ${scope}; do not guess or reuse a sequence from elsewhere. No dispatch occurred.` };
-}
-
 function lastBoundary(session) {
   const events = session.snapshotEvents();
   const i = events.findLastIndex(e => e.type === 'turn/end' || e.type === 'turn/start');
@@ -160,17 +144,21 @@ function observedWait(session, wait) {
     || (e.type === 'goal/change' && e.data?.goal?.phase === 'paused'));
 }
 
-// [session-bridge-sender-patch 2026-11-26 -06:00]
-// The coordination regression reproduces native_work_input_required when an
-// ordinary handoff cites an event from another session. Sequence numbers are
-// session-relative; do not look up the sender's same number or treat a
-// citation as authority. The handoff regression covers foreign and absent
-// citations; requests and guarded sends keep the native proof.
-function handoffCitation(args) {
+// [dsh-session-bridge 2026-12-21 -06:00] The mounted team.9 handler refused
+// authorized decisions, strict handoffs and continuations without history.
+// Traceability is independent of authorization and the target cursor. Keep
+// native attribution only for matching inputs, otherwise store a citation,
+// never a manufactured user event. The v1 schema also accepts absent sources.
+// Exercised with isolated Windows tools; remote hosts remain unverified.
+function workReference(args, session) {
   if (!Number.isSafeInteger(args.sourceSeq) || args.sourceSeq < 0) return null;
   const id = args.sourceSessionId;
-  const sessionId = text(id, COORDINATION_MAX_LENGTHS.sourceSessionId) && !/[\s\p{Cc}\p{Cf}]/u.test(id) ? id : null;
-  return { kind: 'citation', seq: args.sourceSeq, ...(sessionId ? { sessionId } : {}) };
+  if (id !== undefined && (!text(id, COORDINATION_MAX_LENGTHS.sourceSessionId) || /[\s\p{Cc}\p{Cf}]/u.test(id))) return null;
+  if (session && (id === undefined || id === session.id)) {
+    const input = workInput(session, args.sourceSeq);
+    if (input) return input;
+  }
+  return { kind: 'citation', seq: args.sourceSeq, ...(id ? { sessionId: id } : {}) };
 }
 
 function openingText(row) {
@@ -393,19 +381,10 @@ export function createCoordination(ctx, table) {
       const strict = strictCoordination(args);
       if (action === 'continuation' && !strict) return noSend('exact_continuation_fence_required');
       const ordinaryHandoff = action === 'handoff' && !strict;
-      let source;
-      if (ordinaryHandoff) {
-        source = handoffCitation(args);
-      } else {
-        if (!Object.hasOwn(args, 'sourceSeq')) return missingWorkInput(action, 'missing');
-        const sourceId = action === 'continuation' ? args.sessionId : caller.id;
-        if (Object.hasOwn(args, 'sourceSessionId') && args.sourceSessionId !== sourceId) return missingWorkInput(action, 'wrong_session');
-        const lookup = liveTarget(ctx, args.sessionId);
-        if (!lookup.agent) return noSend(lookup.reason);
-        const owner = action === 'continuation' ? lookup.agent : caller;
-        source = workInput(owner.session, args.sourceSeq);
-        if (!source) return missingWorkInput(action, 'wrong_event');
-      }
+      const lookup = ordinaryHandoff ? null : liveTarget(ctx, args.sessionId);
+      if (lookup && !lookup.agent) return noSend(lookup.reason);
+      const owner = action === 'continuation' ? lookup.agent : caller;
+      const source = workReference(args, ordinaryHandoff ? undefined : owner.session);
       const workKey = args.workKey.trim();
       const id = idFor([action, caller.id, args.sessionId, workKey]);
       // Preserve readback for an already-recorded handoff/continuation pair.
@@ -415,7 +394,7 @@ export function createCoordination(ctx, table) {
       const old = table.get(id) ?? (alternate?.open.messageId === args.messageId ? alternate : undefined);
       const receipt = old?.open.receipt;
       if (old && (receipt?.dispatched !== false || receipt.targetPreparation === 'unknown_do_not_resend')) return priorResult(old, old.open);
-      if (old && (old.id !== id || old.nextAction !== args.nextAction.trim() || !sameSource(old.source, source)
+      if (old && (old.id !== id || old.nextAction !== args.nextAction.trim() || (source && !sameSource(old.source, source))
         || (args.messageId && old.open.messageId !== args.messageId)
         || (receipt.requestedMode !== undefined && receipt.requestedMode !== (args.mode ?? 'steer'))
         || (receipt.strict !== undefined && receipt.strict !== strict))) return noSend('coordination_identity_conflict');

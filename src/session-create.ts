@@ -85,8 +85,9 @@ export async function createBridgeSession(
   const firstInput = options.prompt?.trim()
     ? agentMessageWithSender(ctx, { id: caller?.session.id, session: caller?.session }, options.prompt.trim())
     : undefined
-  // Group in the owning workspace even when the work happens elsewhere (workspace-target.js).
-  const workspacePlan = await planBridgeTarget(ctx, { workspaceId: options.workspaceId, cwd: options.cwd, caller: caller?.session })
+  // An implicit successor can inherit the same group and effective directory.
+  const inherited = caller && !options.workspaceId && !options.cwd ? await registry.get?.(caller.session.id) : undefined
+  const workspacePlan = await planBridgeTarget(ctx, { workspaceId: options.workspaceId, cwd: options.cwd, caller: caller?.session, inherited })
   const targetCwd = workspacePlan?.headerCwd ?? await resolveTargetCwd(ctx, options.callerCwd ?? caller?.session.header.cwd, options)
   const sessionId = `${options.idPrefix ?? 'sb-'}${randomUUID()}`
   const handle = await createNativeBridgeAgent(ctx, { ...options, sessionId, cwd: targetCwd })
@@ -103,6 +104,8 @@ export async function createBridgeSession(
     sessionId,
     ...(typeof options.title === 'string' && options.title.trim() !== '' ? { title: options.title.trim() } : {}),
     cwd: targetCwd,
+    ...(entered.workingDirectory ? { initialDirectory: entered.workingDirectory } : {}),
+    ...(entered.writableRoot ? { initialWritableRoot: entered.writableRoot } : {}),
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(provider !== '' ? { provider } : {}),
     ...(model !== '' ? { model } : {}),

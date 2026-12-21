@@ -22,18 +22,18 @@ pinning), and **auto-archive** stale sessions every hour by age.
 
 - **Create real DSH sessions.** `session_bridge_create` makes a new main
   session (top-level UI session) in the current workspace, or in another
-  workspace when you pass `workspaceId` / `cwd`. When both are given, a directory
-  owned by a different registered workspace is rejected before creation or first
-  prompt delivery; an unregistered task copy can still be grouped explicitly.
+  workspace when you pass `workspaceId` / `cwd`. When both are given, the session joins
+  `workspaceId` and enters `cwd` before the first prompt, even for a different
+  registered project or its worktree. With only `cwd`, the group is inferred.
   It can send one first prompt and optionally block until the first reply. The creator must choose
   `provider` and `model`, plus `reasoningEffort` whenever that model offers
   efforts. Nothing is inherited or defaulted: a missing or unsupported choice
   is refused before any session exists. An async create
   (no `waitForReply`) returns a `sinceSeq` anchor for a later precise `wait`.
-- **Send messages to any session.** `session_bridge_send` appends a turn
-  (`mode=queue`) or injects steering into the running step (`mode=steer`), and
-  can optionally wait for the next reply. An async send also returns a
-  `sinceSeq` anchor.
+- **Coordinate existing work.** `session_bridge_send` takes a decision request,
+  a handoff or a continuation. `sourceSeq` is optional for tracing, never a
+  permission grant. Strict sends (including continuations) require the target's
+  `expectedSeq` and a stable `messageId`. Do not replay uncertain deliveries.
 - **Wait for a reply or a segment.** `session_bridge_wait` blocks until new
   assistant output appears after `sinceSeq` (default: the latest event seq at
   call time): `waitFor=reply` (default) returns as soon as a new **text** reply

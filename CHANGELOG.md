@@ -1,3 +1,8 @@
+# 0.9.0-team.10
+
+- Separate workspace grouping from the working directory. An explicit group can use directories belonging to other registered projects, including worktrees. Only passing a directory still infers its group.
+- `sourceSeq` is optional for all coordination, including requests and guarded sends. References trace existing work, not authorization. Strict target cursors, delivery identities and no-replay behavior remain in force.
+
 # 0.9.0-team.9
 
 - **`session_bridge_send` explains and checks the conditional `sourceSeq` requirement before sending.** Requests and strict handoffs cite committed native input from the sender session; guarded continuations cite input from the receiving session. Missing, invalid or foreign sources return `native_work_input_required` with `dispatched: false` and separate recovery guidance. Ordinary handoff citations are still optional. A dispatched or uncertain operation must not be replayed.

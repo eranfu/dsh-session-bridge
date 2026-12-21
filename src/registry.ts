@@ -12,6 +12,8 @@ export interface BridgeRecord {
   title?: string
   cwd?: string
   workspaceId?: string
+  initialDirectory?: string
+  initialWritableRoot?: string
   provider?: string
   model?: string
   createdAt: number
@@ -40,6 +42,8 @@ async function readRecords(): Promise<BridgeRecord[]> {
       ...(typeof record.title === 'string' ? { title: record.title } : {}),
       ...(typeof record.cwd === 'string' ? { cwd: record.cwd } : {}),
       ...(typeof record.workspaceId === 'string' ? { workspaceId: record.workspaceId } : {}),
+      ...(typeof record.initialDirectory === 'string' ? { initialDirectory: record.initialDirectory } : {}),
+      ...(typeof record.initialWritableRoot === 'string' ? { initialWritableRoot: record.initialWritableRoot } : {}),
       ...(typeof record.provider === 'string' ? { provider: record.provider } : {}),
       ...(typeof record.model === 'string' ? { model: record.model } : {}),
       createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
@@ -76,14 +80,17 @@ export class BridgeRegistry {
   }
 
   /** 新增 / 更新一条记录并落盘（best-effort，不阻塞调用方）。 */
-  record(input: { sessionId: string; title?: string; cwd?: string; workspaceId?: string; provider?: string; model?: string; source: 'create' | 'resume' | 'discover' }): void {
+  record(input: Omit<BridgeRecord, 'createdAt' | 'updatedAt' | 'lastActivityAt'>): void {
     const now = Date.now()
     const prior = this.records.get(input.sessionId)
+    const initial = input.source === 'create' ? input : prior?.cwd === input.cwd ? prior : undefined
     const next: BridgeRecord = {
       sessionId: input.sessionId,
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      ...(initial?.initialDirectory ? { initialDirectory: initial.initialDirectory } : {}),
+      ...(initial?.initialWritableRoot ? { initialWritableRoot: initial.initialWritableRoot } : {}),
       ...(input.provider !== undefined ? { provider: input.provider } : {}),
       ...(input.model !== undefined ? { model: input.model } : {}),
       createdAt: prior?.createdAt ?? now,

@@ -10,7 +10,7 @@ export interface BridgeTargetResult {
   writableRoot?: string
   workingDirectoryError?: string
 }
-export function planBridgeTarget(ctx: unknown, options?: { workspaceId?: string; cwd?: string; caller?: unknown }): Promise<BridgeTargetPlan | undefined>;
+export function planBridgeTarget(ctx: unknown, options?: { workspaceId?: string; cwd?: string; caller?: unknown; inherited?: { workspaceId?: string; initialDirectory?: string } | undefined }): Promise<BridgeTargetPlan | undefined>;
 export function enterBridgeWorkingDirectory(ctx: unknown, agent: unknown, plan: BridgeTargetPlan): Promise<BridgeTargetResult>;
 export function installBridgeWorkspaceGrants(ctx: unknown, registry: { get(sessionId: string): Promise<unknown> }): void;
 export function bridgeTargetFields(created: BridgeTargetResult): BridgeTargetResult;

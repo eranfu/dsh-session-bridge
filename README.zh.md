@@ -16,11 +16,11 @@
 ## 功能
 
 - **创建真实 DSH 会话。** `session_bridge_create` 在当前工作区创建新的主会话（顶层 UI 会话），
-  传 `workspaceId` / `cwd` 则跨工作区；两者同时传入时，若目录归属另一已注册工作区，创建与首条任务投递都会被拒绝。未被工作区认领的任务副本仍可显式分组。可选发送首条 prompt 并阻塞等待首条回复。`provider` / `model`
+  `workspaceId` 决定分组，`cwd` 决定实际工作目录。一个分组可用多个目录，包括其他已登记工作区及其 worktree。只传 `cwd` 时按目录推断分组。可选发送首条 prompt 并阻塞等待首条回复。`provider` / `model`
   必须由创建者指定，模型提供 effort 档位时 `reasoningEffort` 也必填；不继承、不用默认值，缺失或不支持时在创建前拒绝。异步创建（不带 `waitForReply`）会返回 `sinceSeq` 锚点，
   之后可用它精确地 `session_bridge_wait` 取回首条回复。
-- **向任意会话发消息。** `session_bridge_send` 追加一轮（`mode=queue`）或向运行中的步骤注入
-  steering（`mode=steer`），可选等待下一条回复；异步发送同样返回 `sinceSeq` 锚点。
+- **跨会话协作。** `session_bridge_send` 支持请求决策、交接和续办。`sourceSeq` 仅供追溯，可省略，不产生授权。
+  严格发送（包括续办）仍须提供收件方的 `expectedSeq` 和稳定的 `messageId`。结果未知时不要重发。
 - **等待回复或段落。** `session_bridge_wait` 阻塞直至 `sinceSeq` 之后出现新的 assistant 输出
   （默认 `sinceSeq` = 调用时刻的最新事件 seq）：`waitFor=reply`（默认）在有新的**文本**回复可读时
   立即返回；`waitFor=segment` 在任意新**已完成输出步骤**出现时立即返回（一个 `assistant/message`
