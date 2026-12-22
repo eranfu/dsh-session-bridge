@@ -30,8 +30,14 @@ pinning), and **auto-archive** stale sessions every hour by age.
   efforts. Nothing is inherited or defaulted: a missing or unsupported choice
   is refused before any session exists. An async create
   (no `waitForReply`) returns a `sinceSeq` anchor for a later precise `wait`.
-- **Coordinate existing work.** `session_bridge_send` takes a decision request,
-  a handoff or a continuation. `sourceSeq` is optional for tracing, never a
+- **Message a live, unarchived peer.** `session_bridge_send({sessionId, message})`
+  takes the exact session ID and text (max 1600 UTF-16 units). It defaults to
+  `steer`; use `mode: "queue"` for a later turn. Delivery is not a read receipt.
+  Do not acknowledge receipt; reconcile unknown results with `{action: "read", coordinationId}`.
+  For tracked work use `{action: "handoff", sessionId, workKey, nextAction}`
+  instead of `message`. Only ordinary handoff restores offline or archived sessions.
+  Use `action: "request"` with the same fields to ask for a decision.
+  `sourceSeq` is optional for tracing, never a
   permission grant. Strict sends (including continuations) require the target's
   `expectedSeq` and a stable `messageId`. Do not replay uncertain deliveries.
 - **Wait for a reply or a segment.** `session_bridge_wait` blocks until new
@@ -487,7 +493,7 @@ registration and junction; not re-assembled on restart).
 | Tool | What it does |
 |---|---|
 | `session_bridge_create` | Create a main session (current or another workspace via `workspaceId` / `cwd`); optional first prompt + `waitForReply`; async creates return a `sinceSeq` anchor. |
-| `session_bridge_send` | Send a message (`mode=queue`/`steer`); optional wait-for-reply; async sends return a `sinceSeq` anchor. |
+| `session_bridge_send` | Send `{sessionId, message}` asynchronously; confirmed delivery returns a `sinceSeq` anchor. |
 | `session_bridge_wait` | Wait for new output after `sinceSeq` (default: latest seq at call time; `-1` counts existing events): `waitFor=reply` (text) or `waitFor=segment` (any completed step, no full-turn wait); optional `requireTurnEnd`; falls back to the pre-existing reply with `stale` when nothing new arrives. |
 | `session_bridge_read` | Read messages — live or offline; `sinceSeq` paging, `role` filter, `limit`. |
 | `session_bridge_segments` | Read completed output segments (each finished assistant step) incrementally by paragraph — live or offline. |

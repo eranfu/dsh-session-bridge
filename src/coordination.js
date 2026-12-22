@@ -3,8 +3,7 @@
  * In sender.19 the Focused policy reached the model, but both send branches
  * still inserted any non-empty body into the target's waking inbox. On rc.5
  * even a turn with no reply can end and reach notification consumers. The
- * producer now admits a coordination operation, never an untyped broadcast.
- * Requests and guarded sends carry an actual local input boundary; replies
+ * producer scoped coordination operations to exact participants. Decision replies
  * and release notifications spend an exact participant-owned outstanding need.
  * State-only changes use the Cordis storage domain, not an inbox or a turn.
  * Test with neutral callers, the prepared bridge and the real Host driver;
@@ -31,6 +30,7 @@ import { strictSend, strictSendRequested } from './strict-send.js';
 // Verified by temporary impact-surface regressions (src + built lib/index.js),
 // pnpm typecheck/build/smoke and strict check-dsh-compat on Windows x64 (pure JS).
 export const COORDINATION_MAX_LENGTHS = Object.freeze({
+  message: 1600,
   sessionId: 256,
   sourceSessionId: 256,
   workKey: 200,
@@ -40,6 +40,7 @@ export const COORDINATION_MAX_LENGTHS = Object.freeze({
   messageId: 256,
 });
 const FIELD_TOO_LONG_REASONS = Object.freeze({
+  message: 'message_too_long',
   sessionId: 'session_id_too_long',
   sourceSessionId: 'source_session_id_too_long',
   workKey: 'work_key_too_long',
@@ -51,7 +52,9 @@ const FIELD_TOO_LONG_REASONS = Object.freeze({
 const nonEmptyText = value => typeof value === 'string' && value.trim().length > 0;
 const text = (value, max) => nonEmptyText(value) && value.length <= max;
 const idFor = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-const noSend = reason => ({ accepted: false, dispatched: false, reason });
+const sendUsage = 'Plain: session_bridge_send({sessionId, message}). For tracked work use {action: "handoff", sessionId, workKey, nextAction} or replace "handoff" with "request". Do not mix them.';
+const noSend = reason => ({ accepted: false, dispatched: false, reason,
+  ...(['recipient_and_message_required', 'mixed_message_and_coordination', 'exact_recipient_work_and_action_required'].includes(reason) ? { usage: sendUsage } : {}) });
 const fieldTooLong = (field, value) => ({
   ...noSend(FIELD_TOO_LONG_REASONS[field]),
   field,
@@ -181,6 +184,20 @@ function openingText(row) {
 function sameSource(a, b) {
   return a?.kind === b?.kind && a?.sessionId === b?.sessionId && a?.seq === b?.seq
     && a?.messageId === b?.messageId && a?.senderSessionId === b?.senderSessionId;
+}
+
+// [dsh-session-bridge 2026-12-22 -06:00] A two-field send on team.10
+// returned no_coordination_operation in the native registry. Plain relays
+// need the same durable reservation, not handoff instructions or restoration.
+// Keep the v1 storage envelope readable by older builds; a disjoint key space
+// separates messages from every user-supplied workKey. Read and follow-up
+// operations see the public kind, not an actionable handoff. Windows registry
+// and duplicate tests passed; other host platforms remain unobserved.
+const messageRecordId = (from, to, key) => idFor(['message', from, to, key]);
+function publicRecord(row) {
+  if (row?.kind !== 'handoff' || row.id !== messageRecordId(row.from, row.to, row.workKey)) return row;
+  const { id, from, to, nextAction: message, open } = row;
+  return { id, kind: 'message', from, to, message, open };
 }
 
 function priorResult(row, entry) {
@@ -356,11 +373,30 @@ export function createCoordination(ctx, table) {
     const caller = exec.agent, signal = exec.signal;
     if (closing || signal?.aborted || !caller || !text(caller.id, COORDINATION_MAX_LENGTHS.sessionId) || ctx.agents.get(caller.id) !== caller) return noSend('caller_stopped');
     const action = args.action;
+    if (action === undefined) {
+      if (Object.keys(args).some(k => !['sessionId', 'message', 'mode', 'messageId', 'expectedSeq', 'waitForReply'].includes(k))) return noSend('mixed_message_and_coordination');
+      if (!nonEmptyText(args.sessionId) || caller.id === args.sessionId || !nonEmptyText(args.message)) return noSend('recipient_and_message_required');
+      const over = firstTooLong(args, ['sessionId', 'message', 'messageId']);
+      if (over) return over;
+      let strict;
+      try { strict = strictSendRequested(args); } catch (error) { return { ...noSend('invalid_strict_send'), message: error.message }; }
+      if (!strict && !nonEmptyText(exec.callId)) return noSend('missing_native_call_id');
+      const workKey = idFor(strict ? ['strict', args.messageId] : ['call', exec.callId]);
+      const id = messageRecordId(caller.id, args.sessionId, workKey);
+      const old = table.get(id);
+      if (old) return old.nextAction === args.message ? priorResult(old, old.open) : noSend('coordination_identity_conflict');
+      const target = liveTarget(ctx, args.sessionId);
+      if (!target.agent) return noSend(target.reason);
+      const messageId = args.messageId ?? `msg-${id}`;
+      const row = { id, kind: 'handoff', from: caller.id, to: args.sessionId, workKey, nextAction: args.message, open: { messageId } };
+      return persistDelivery(row, 'open', caller, args, args.message, row.to, messageId, signal);
+    }
+    if (Object.hasOwn(args, 'message')) return noSend('mixed_message_and_coordination');
     if (!actions.includes(action)) return noSend('no_coordination_operation');
     if (action === 'read') {
       if (!nonEmptyText(args.coordinationId)) return noSend('exact_coordination_id_required');
       if (args.coordinationId.length > COORDINATION_MAX_LENGTHS.coordinationId) return fieldTooLong('coordinationId', args.coordinationId);
-      const row = table.get(args.coordinationId);
+      const row = publicRecord(table.get(args.coordinationId));
       return visible(row, caller.id) ? { dispatched: false, record: row } : noSend('no_participant_record');
     }
     if (action === 'record') {
@@ -405,7 +441,7 @@ export function createCoordination(ctx, table) {
     }
     if (!nonEmptyText(args.coordinationId)) return noSend('exact_coordination_id_required');
     if (args.coordinationId.length > COORDINATION_MAX_LENGTHS.coordinationId) return fieldTooLong('coordinationId', args.coordinationId);
-    const row = table.get(args.coordinationId);
+    const row = publicRecord(table.get(args.coordinationId));
     if (!visible(row, caller.id) || !['request', 'handoff'].includes(row.kind)) return noSend('no_participant_record');
     if (row.open.receipt?.accepted !== true) return noSend('opening_delivery_unconfirmed');
     if (action === 'answer') {

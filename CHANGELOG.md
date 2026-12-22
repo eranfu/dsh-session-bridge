@@ -1,3 +1,7 @@
+# 0.9.0-team.11
+
+- Send plain text to a live, unarchived peer with `session_bridge_send({sessionId, message})`. The bridge preserves sender attribution, delivery placement and durable no-replay reservations without turning messages into assignments. Tracked operations remain explicit.
+
 # 0.9.0-team.10
 
 - Separate workspace grouping from the working directory. An explicit group can use directories belonging to other registered projects, including worktrees. Only passing a directory still infers its group.

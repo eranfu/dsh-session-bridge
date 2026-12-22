@@ -19,7 +19,8 @@
   `workspaceId` 决定分组，`cwd` 决定实际工作目录。一个分组可用多个目录，包括其他已登记工作区及其 worktree。只传 `cwd` 时按目录推断分组。可选发送首条 prompt 并阻塞等待首条回复。`provider` / `model`
   必须由创建者指定，模型提供 effort 档位时 `reasoningEffort` 也必填；不继承、不用默认值，缺失或不支持时在创建前拒绝。异步创建（不带 `waitForReply`）会返回 `sinceSeq` 锚点，
   之后可用它精确地 `session_bridge_wait` 取回首条回复。
-- **跨会话协作。** `session_bridge_send` 支持请求决策、交接和续办。`sourceSeq` 仅供追溯，可省略，不产生授权。
+- **跨会话发消息。** `session_bridge_send({sessionId, message})` 只需在线且未归档的目标会话 ID 和正文（最多 1600 个 UTF-16 码元）。默认 `steer`，可选 `mode: "queue"`。不要索取或回复礼节性回执。投递不等于已读；结果未知只用 `{action: "read", coordinationId}` 对账。
+  移交已授权工作用 `{action: "handoff", sessionId, workKey, nextAction}`，普通交接可恢复离线或已归档的会话。请求决策用同样字段改为 `action: "request"`。两者都不混传 `message`。`sourceSeq` 仅供追溯，可省略，不产生授权。
   严格发送（包括续办）仍须提供收件方的 `expectedSeq` 和稳定的 `messageId`。结果未知时不要重发。
 - **等待回复或段落。** `session_bridge_wait` 阻塞直至 `sinceSeq` 之后出现新的 assistant 输出
   （默认 `sinceSeq` = 调用时刻的最新事件 seq）：`waitFor=reply`（默认）在有新的**文本**回复可读时
@@ -388,7 +389,7 @@ dev_inject_plugin D:\code\dsh-session-bridge
 | 工具 | 作用 |
 |---|---|
 | `session_bridge_create` | 创建主会话（当前或其它工作区，经 `workspaceId` / `cwd`）；可选首条 prompt + `waitForReply`；异步时返回 `sinceSeq` 锚点。 |
-| `session_bridge_send` | 发消息（`mode=queue`/`steer`）；可选等待回复；异步时返回 `sinceSeq` 锚点。 |
+| `session_bridge_send` | `{sessionId, message}` 异步发消息；确认投递时返回 `sinceSeq` 锚点。 |
 | `session_bridge_wait` | 等待 `sinceSeq` 之后新输出（默认 = 调用时刻最新 seq，`-1` = 从头发算）：`waitFor=reply`（文本）或 `waitFor=segment`（任一已完成步骤即返回，无需等整个 turn）；可选 `requireTurnEnd`；零新输出时回落既有回复并置 `stale`。 |
 | `session_bridge_read` | 读取消息 —— live 或离线；`sinceSeq` 分页、`role` 过滤、`limit`。 |
 | `session_bridge_segments` | 增量读取已完成输出段落（每个已完成的 assistant 步骤）—— live 或离线。 |

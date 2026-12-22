@@ -130,19 +130,19 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
   // TypeScript entry in system-prompt/assemble when PTC renders `unknown`.
   const base = defineTool({
     name: 'session_bridge_send',
-    description: focusedDescription('Coordinate one existing responsibility. Free text alone does not send, change an inbox, or wake anyone. Request a decision or hand off a concrete next action to its exact owner; use a stable workKey for this occurrence. Hand off only work already authorized. Source citations are optional for all actions; omit them rather than searching history or guessing. A citation never grants authority. Strict sends, including continuation, still use expectedSeq and messageId together. A request, answer, release notification, continuation or strict send reaches only a live, unarchived owner and is otherwise refused. An ordinary handoff may cite the original source; it restores its existing offline recipient and unarchives it if needed (it never creates a session), and wakes normal work without rearming any Goal. Use answer only for the open request; never acknowledge receipt. For release, record the fact once. It notifies the other participant only if they recorded a still-current blocked next action for this exact coordination. For status that must be kept locally, use record; otherwise do nothing. Use read with the exact coordinationId to inspect state or reconcile an uncertain send. dispatched:false is not a successful send. Never retry an uncertain send or switch routes to recover one. Native user sends are separate. Enforced maxLength limits (UTF-16 code units): nextAction <= 1600, evidence <= 1200, sessionId / sourceSessionId / messageId <= 256, workKey <= 200, coordinationId <= 64.'),
+    description: 'Send a plain message: session_bridge_send({sessionId, message}). No action or workKey needed.\n\n' + focusedDescription('Only an ordinary handoff restores an existing offline or archived recipient; other sends require a live unarchived session. No Goal is rearmed. For tracked work use {action: "handoff", sessionId, workKey, nextAction} or replace "handoff" with "request". Optional citations never grant authority. Do not acknowledge receipt. For an unknown outcome use {action: "read", coordinationId}; never resend or switch routes.'),
     parameters: {
-      action: { type: 'string', enum: actions, description: 'request asks for a decision; handoff transfers authorized work; continuation resumes an assignment with expectedSeq and messageId. Source references are optional. answer settles an open request; wait_release / unwait_release changes only your own wait; release or record saves facts; read is passive.' },
-      sessionId: { type: 'string', description: 'Exact owner for request/handoff/continuation (max 256 chars). Requests, continuations and strict sends need it live and unarchived; only an ordinary handoff restores an existing offline recipient or unarchives an archived one. For an existing record the other participant is derived, not supplied.' },
-      message: { type: 'string', description: 'Legacy argument; does not cause a send. Use the coordination operation or native human input instead.' },
+      sessionId: { type: 'string', description: 'Exact recipient for a plain message, request, handoff or continuation (max 256 chars).' },
+      message: { type: 'string', description: 'Plain text to send with sessionId (max 1600 UTF-16 units). Omit action and coordination fields.' },
+      mode: { type: 'string', enum: ['steer', 'queue'], description: 'Message or new work: steer (default) at the next step boundary, queue for a later turn. Strict sends: steer only.' },
+      action: { type: 'string', enum: actions, description: 'Omit for plain text. request asks for a decision; handoff transfers authorized work; continuation requires expectedSeq and messageId. answer settles a request; wait_release / unwait_release changes your wait; release notifies only a current waiter; record and read never send.' },
       sourceSeq: { type: 'integer', description: 'Optional event number for traceability only. Omit if unknown. Not the current target cursor (expectedSeq).' },
       sourceSessionId: { type: 'string', description: 'Optional original work session for sourceSeq (max 256 chars). Citations are not authorization.' },
       workKey: { type: 'string', description: 'Same stable reference for the same real work/resource occurrence; do not mint another to repeat a send. Required to open work or keep a record (max 200 chars).' },
       nextAction: { type: 'string', description: 'Only the concrete action the recipient needs now (max 1600 chars). For wait_release, YOUR blocked next action once the exact resource is available (max 1600 chars).' },
-      coordinationId: { type: 'string', description: 'Exact ID of the previously recorded request or handoff (max 64 chars). For answer, wait_release, unwait_release, release and read only.' },
+      coordinationId: { type: 'string', description: 'Exact ID for read (including plain messages), answer, wait_release, unwait_release or release (max 64 chars).' },
       outcome: { type: 'string', enum: ['granted', 'declined', 'answered'], description: 'Material decision for an open request, not a receipt.' },
       evidence: { type: 'string', description: 'Minimal decision, release observation or local fact and its checkable reference (max 1200 chars). For answer, release or record.' },
-      mode: { type: 'string', enum: ['steer', 'queue'], description: 'steer (default) delivers at the next step boundary without stopping work; queue deliberately schedules a later turn. For opening work only.' },
       expectedSeq: { type: 'integer', description: 'Strict send: exact last committed target event, with messageId. Live idle, unchanged and unarchived only, with no pending input/open turn.' },
       messageId: { type: 'string', description: 'Strict send: stable paired ID for exact reconciliation (max 256 chars). On an ordinary handoff, an optional stable ID for exact readback without a cursor (not a fence, max 256 chars). Never change it in order to resend.' },
       waitForReply: { type: 'boolean', description: 'Only false or omitted. Open a request for an actual decision; do not wait for a courtesy reply.' },
@@ -158,10 +158,12 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
           : delivered ? [`sent to ${value.sessionId}`, ...deliveryFeedbackLines(value)]
             : ['Coordination state (no new confirmed dispatch).', `dispatched: ${value.dispatched}`,
               ...(value.reason ? [value.reason] : []), ...lengthDetail,
+              ...(value.message ? [value.message] : []),
+              ...(value.usage ? [value.usage] : []),
               ...(value.storageCode ? [`storage: ${value.storageCode}`] : []),
               ...(value.strict ? strictSendFeedback(value) : [])];
         if (delivered && value.unarchived) lines.push('The recipient was unarchived before dispatch.');
-        if (value.dispatched === 'unknown' && !value.strict) lines.push('Dispatch outcome is unknown; reconcile the exact record. Do not resend.');
+        if ((value.dispatched === 'unknown' || value.accepted === 'unknown') && !value.strict) lines.push('Dispatch outcome is unknown; reconcile the exact record. Do not resend.');
         if (value.targetPreparation === 'unknown_do_not_resend') lines.push('Recipient preparation outcome is unknown; reconcile before acting. Do not resend.');
         if (value.recordResult === 'unknown_do_not_resend') lines.push('The delivery receipt could not be recorded; the outcome above stands. Do not resend.');
         if (value.coordinationId) lines.push(`coordinationId: ${value.coordinationId} (read state; do not resend an unknown outcome)`);
@@ -169,7 +171,6 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
       },
     },
     async execute(args, exec) {
-      if (!args.action) return { accepted: false, dispatched: false, reason: 'no_coordination_operation' };
       if (args.waitForReply === true) return { accepted: false, dispatched: false, reason: 'use_request_for_material_answer' };
       const start = opening;
       if (!start) return unavailable('not-mounted');
