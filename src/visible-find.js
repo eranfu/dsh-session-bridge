@@ -6,7 +6,7 @@ export async function findVisible(env,args,ops,limit,signal,cut){
   const items=[],projected=new Map();
   if(cut.rows.some(({header})=>!env.ctx.agents.get(header.id))){
     const result=await env.ctx.sessionController.list({},signal);check();
-    for(const r of result.items){const v=r.projections?.values;const x=v?.title??v?.sessionTitle;const t=typeof x==='string'?x:x?.title;if(typeof t==='string')projected.set(r.sessionId,t);}
+    for(const r of result.items){const v=r.projections?.values;const x=v?.title??v?.sessionTitle;const t=typeof x==='string'?x:x?.title;if(typeof t==='string' && t.trim())projected.set(r.sessionId,t.trim());}
   }
   let inspected=0;const start=Date.now();
   for(const {header:h} of cut.rows){

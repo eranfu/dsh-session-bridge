@@ -455,8 +455,12 @@ export function createCoordination(ctx, table) {
         if (args.evidence.length > COORDINATION_MAX_LENGTHS.evidence) return fieldTooLong('evidence', args.evidence);
       }
       const messageId = `answer-${row.id}`;
+      // [dsh-session-bridge 2026-12-22 -06:00] A synthetic archived refusal
+      // followed by a lost retry receipt left the old refusal eligible for a
+      // second sweep. Reserve only the original decision and identity: a
+      // missing receipt now means unknown, including after owner recreation.
       const answer = row.answer && answerRetryable(row.answer)
-        ? row.answer
+        ? { outcome: row.answer.outcome, evidence: row.answer.evidence, messageId }
         : { outcome: args.outcome, evidence: args.evidence.trim(), messageId };
       return persistDelivery({ ...row, answer }, 'answer', caller, {},
         `Decision on coordination ${row.id} (${row.workKey}): ${answer.outcome}\n${answer.evidence}\nNo receipt reply needed.`, row.from, messageId, signal);

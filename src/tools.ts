@@ -41,6 +41,7 @@ import {
 } from './core.ts'
 import { createBridgeSession, type BridgeSessionCaller } from './session-create.ts'
 import type { BridgeRegistry } from './registry.ts'
+import { describeError } from './errors.ts'
 import type { SessionMonitor, MonitorConfig, MonitorEntryState, CoTRule } from './monitor.ts'
 import type { ArchivePolicy, LoopPolicy } from './config.ts'
 import type { FavoritesStore } from './favorites.ts'
@@ -289,7 +290,7 @@ function registerResume(env: BridgeEnv): void {
           createdAt: rec.header.createdAt,
         }))
       } catch (error) {
-        throw new Error('session persistence unavailable: ' + (error instanceof Error ? error.message : String(error)))
+        throw new Error('session persistence unavailable: ' + describeError(error))
       }
       const header = headers.find((h) => h.id === args.sessionId)
       if (header === undefined) {
@@ -428,7 +429,7 @@ function registerSegments(env: BridgeEnv): void {
           events = inspection.events
           live = false
         } catch (error) {
-          throw new Error(String(error))
+          throw new Error(describeError(error))
         }
       }
       const sinceSeq = typeof args.sinceSeq === 'number' && Number.isInteger(args.sinceSeq) && args.sinceSeq >= 0 ? args.sinceSeq : 0
@@ -510,7 +511,7 @@ function registerRead(env: BridgeEnv): void {
         try {
           inspection = await inspectPersistedSession(env.ctx, args.sessionId)
         } catch (error) {
-          throw new Error('cannot read session ' + JSON.stringify(args.sessionId) + ': ' + (error instanceof Error ? error.message : String(error)))
+          throw new Error('cannot read session ' + JSON.stringify(args.sessionId) + ': ' + describeError(error))
         }
         events = inspection.events
         live = false
@@ -593,7 +594,27 @@ function registerFind(env: BridgeEnv): void {
       const limit = clampLimit(args.limit, 10, 50)
       if (typeof args.workspaceId === 'string' && args.workspaceId.trim() && args.includeArchived !== true) return asJson(await findWorkspace(env,args,{live:()=>liveAgents(env),events:sessionEvents,title:titleOf},limit,exec.signal));
       if (args.liveOnly === true && args.includeArchived !== true) return asJson(await findLive(env,args,{events:sessionEvents,title:titleOf,groups:()=>workspaceBySession(env.ctx),groupPath:cwd=>workspaceByPath(env.ctx,cwd)},limit,exec.signal));
-      if(args.includeArchived!==true){const p=(env.ctx.sessionPersistence as unknown as {captureOrdinaryDirectory?:()=>unknown});if(typeof p.captureOrdinaryDirectory==='function')return asJson(await findVisible(env,args,{title:titleOf,events:sessionEvents,coldTitle:async id=>titleOf((await inspectPersistedSession(env.ctx,id)).events)},limit,exec.signal,p.captureOrdinaryDirectory()));}
+      // [dsh-session-bridge 2026-12-22 -06:00] Without the visible provider,
+      // a synthetic hidden parent still triggered a full scan and its child
+      // leaked. Only an unchanged empty archive permits a stock ordinary list;
+      // explicit history, scoped workspace and live ancestry remain separate.
+      const includeArchived = args.includeArchived === true
+      const persistenceOwner = env.ctx.sessionPersistence as unknown as { captureOrdinaryDirectory?: () => unknown }
+      if (!includeArchived && persistenceOwner.captureOrdinaryDirectory !== undefined) {
+        return asJson(await findVisible(env, args, {
+          title: titleOf, events: sessionEvents,
+          coldTitle: async id => titleOf((await inspectPersistedSession(env.ctx, id)).events),
+        }, limit, exec.signal, persistenceOwner.captureOrdinaryDirectory()))
+      }
+      const archive = env.ctx.workspaceRegistry.archivedSessionIds
+      const confirm = () => {
+        exec.signal?.throwIfAborted()
+        if (!Array.isArray(archive) || (!includeArchived && (archive.length || env.ctx.workspaceRegistry.archivedSessionIds !== archive
+            || persistenceOwner.captureOrdinaryDirectory !== undefined))) {
+          throw Error('Visible session directory unavailable or changed; use a workspaceId or liveOnly for scoped queries')
+        }
+      }
+      confirm()
       const wsById = workspaceBySession(env.ctx)
       const items: BridgeFindItem[] = []
       for (const agent of liveAgents(env)) {
@@ -616,8 +637,10 @@ function registerFind(env: BridgeEnv): void {
         try {
           // dsh >= 0.1.5-alpha.1：list() 返回 { header: SessionHeader, revision, ... } 快照，
           // 不再平铺 id/cwd；旧版直接返回 header 平铺字段。两者都按新形状读，向下兼容。
-          const persistence = env.ctx.sessionPersistence as unknown as { list(): Promise<readonly { header: { id: string; cwd?: string; parentSession?: string; origin?: 'subagent'; createdAt: number; agentPreset?: string } }[]> }
-          for (const rec of await persistence.list()) {
+          const persistence = env.ctx.sessionPersistence as unknown as { list(): Promise<readonly { header: { id: string; cwd?: string; parentSession?: string; origin?: string; createdAt: number; agentPreset?: string } }[]> }
+          const snapshots = await persistence.list()
+          confirm()
+          for (const rec of snapshots) {
             const header = rec.header
             if (items.some((item) => item.sessionId === header.id)) continue
             items.push({
@@ -632,7 +655,8 @@ function registerFind(env: BridgeEnv): void {
             })
           }
         } catch (error) {
-          console.warn('[dsh-session-bridge] offline listing failed:', error instanceof Error ? error.message : String(error))
+          if (!includeArchived) throw error
+          console.warn('[dsh-session-bridge] offline listing failed:', describeError(error))
         }
       }
       // Offline titles come from the Host title projection (one list call), not
@@ -653,8 +677,10 @@ function registerFind(env: BridgeEnv): void {
           for (const item of items) if (!item.live && item.title === undefined && projected.has(item.sessionId)) item.title = projected.get(item.sessionId)
         }
       } catch { /* keep the bounded log fallback below */ }
+      confirm()
       let registryRecords: Array<{ sessionId: string; title?: string }> = []
       try { registryRecords = await env.registry.all() } catch { registryRecords = [] }
+      confirm()
       const bridgeTitles = new Map<string, string>()
       for (const item of items) {
         const rec = registryRecords.find((r) => r.sessionId === item.sessionId)
@@ -675,6 +701,7 @@ function registerFind(env: BridgeEnv): void {
         for (const item of items) {
           if (inspected >= 30 || Date.now() - lazyStartedAt > 10000) break
           if (item.live || item.title !== undefined) continue
+          confirm()
           try {
             const inspection = await inspectPersistedSession(env.ctx, item.sessionId)
             item.title = titleOf(inspection.events)
@@ -684,18 +711,9 @@ function registerFind(env: BridgeEnv): void {
           }
         }
       }
-      // [session-bridge-sender-patch 2026-11-16 -06:00] Archive = hidden-only; the
-      // workspace registry global set is authoritative. Read it fail-open (an
-      // unreadable getter must not blank the whole directory) and match by string
-      // id only — do not copy the GUI subagent/blank visibility rules here.
-      let archivedIds = new Set<string>()
-      try {
-        const ids = (env.ctx.workspaceRegistry as { archivedSessionIds?: readonly unknown[] } | undefined)?.archivedSessionIds
-        if (Array.isArray(ids)) archivedIds = new Set(ids.map(String))
-      } catch { /* archive set unavailable: keep the unfiltered view */ }
-      const includeArchived = args.includeArchived === true
+      confirm()
+      const archivedIds = new Set<string>(archive.map(String))
       const filtered = items.filter((item) => {
-        if (!includeArchived && archivedIds.has(item.sessionId)) return false
         if (idFilter !== '' && !item.sessionId.toLowerCase().includes(idFilter)) return false
         if (titleFilter !== '') {
           const titles = ((item.title ?? '') + ' ' + (bridgeTitles.get(item.sessionId) ?? '')).toLowerCase()
@@ -1252,7 +1270,7 @@ function registerArchive(env: BridgeEnv): void {
         await env.ctx.workspaceRegistry.archiveSession(sessionId as SessionId, stopActivity ? { stopActivity: true } : undefined)
       } catch (error) {
         const hint = stopActivity ? '' : ' (pass stopActivity: true to archive it anyway and stop its running work)'
-        throw new Error('cannot archive session ' + JSON.stringify(sessionId) + ': ' + (error instanceof Error ? error.message : String(error)) + hint)
+        throw new Error('cannot archive session ' + JSON.stringify(sessionId) + ': ' + describeError(error) + hint)
       }
       const archived = env.ctx.workspaceRegistry.archivedSessionIds.map(String)
       return asJson({ sessionId, stopActivity, archivedSessionIds: archived, totalArchived: archived.length })
@@ -1278,7 +1296,7 @@ function registerArchive(env: BridgeEnv): void {
       try {
         await env.ctx.workspaceRegistry.unarchiveSession(sessionId as SessionId)
       } catch (error) {
-        throw new Error('cannot unarchive session ' + JSON.stringify(sessionId) + ': ' + (error instanceof Error ? error.message : String(error)))
+        throw new Error('cannot unarchive session ' + JSON.stringify(sessionId) + ': ' + describeError(error))
       }
       const archived = env.ctx.workspaceRegistry.archivedSessionIds.map(String)
       return asJson({ sessionId, archivedSessionIds: archived, totalArchived: archived.length })

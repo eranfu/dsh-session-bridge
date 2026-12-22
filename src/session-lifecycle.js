@@ -305,7 +305,7 @@ export async function createNativeBridgeAgent(ctx, options) {
   const created = await controller.create({ sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }) });
   const agent = ctx.agents.get(created.sessionId);
   try {
-    if (created.sessionId !== sessionId || !agent || agent.session.header.origin === 'subagent') throw new Error('unexpected created identity');
+    if (created.sessionId !== sessionId || !agent || agent.session.header.origin != null) throw new Error('unexpected created identity');
     if (agentPreset !== undefined && created.agentPreset !== agentPreset) throw new Error('preset readback mismatch');
     const overrides = overridesOf(options);
     const { after } = await selectOverrides(ctx, nativeOwner(ctx), agent, overrides);

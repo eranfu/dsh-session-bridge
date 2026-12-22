@@ -6,7 +6,7 @@
 
 ## 1. 硬性规则：DSH 依赖只允许声明「下限」，必须向后兼容
 
-本插件必须能装在 **`0.2.2-rc.1` 及之后的任意 DSH 上**（含 `0.2.2-rc.5`、`0.2.2`、`0.3.x`
+本插件必须能装在 **`0.2.2-rc.5` 及之后的任意 DSH 上**（含 `0.2.2-rc.5`、`0.2.2`、`0.3.x`
 以及未来的 `0.3.x` / `1.x`）。为此：
 
 > **所有 `@deepseek-ai/dsh*` 的 `peerDependencies` 只能是 `>=x.y.z` / `>=x.y.z-pre` 形式的下限范围；
@@ -91,7 +91,7 @@ peer 的原因。
 **这一条最近一次生效**：DSH `0.2.2-rc.1` 去掉了裸 `agents.create` / `agents.resume`
 恢复路径，创建与恢复必须走原生 Session Controller（`sessionController.create` /
 `resolveAgent`，模型选择归 `agent.model`）。旧代码在新宿主上跑不了，所以下限随代码一起
-抬到 `>=0.2.2-rc.1`；比它老的 harness 会在安装时收到 `incompatible-version`，这是预期行为。
+抬到 `>=0.2.2-rc.5`；比它老的 harness 会在安装时收到 `incompatible-version`，这是预期行为。
 
 **判定新下限 = 最早一个能跑通新版代码的 DSH 版本**（通常就是破坏发生的那个版本，例如破坏发生在
 `0.3.0-rc.1`，下限就是 `>=0.3.0-rc.1`）。
@@ -103,7 +103,8 @@ peer 的原因。
 2. `package.json` 的 `engines.dsh` 改成**同一条**范围（**权威声明**：`0.2.1-rc.1` 起它单独裁决，
    守卫会校验它与 peer 下限逐字一致）；`dsh.plugin.json` 的 `engines.dsh` 同步改成同一条
    （0.1.x 的遗留元数据，守卫也校验，别让它漂移）；
-3. `devDependencies` 里 12 个 DSH 包的范围改成 `>=新下限`，然后 `pnpm install` 让锁文件解析到下限之后；
+3. `devDependencies` 里 14 个 DSH 包的范围改成 `>=新下限`，然后 `pnpm install` 让锁文件解析到下限之后
+   （其中 `dsh-session-data` / `dsh-session-store` 只被测试用，但仍在同一个字段里，必须同步抬）；
 4. 走完整验证：`pnpm typecheck` / `pnpm check:compat` / `pnpm test` / `pnpm build` / `pnpm smoke`；
 5. 桌面版 harness 单独验闸门（见 §2 末），确认新下限**不高于**运行版本；
 6. `README.md` / `README.zh.md` 的「适配 DSH x 及之后 / verified against」与 `CHANGELOG.md`
@@ -123,7 +124,7 @@ peer 的原因。
 ### 配套要求
 
 - **权威声明是 `package.json` 的 `engines.dsh`**：`0.2.1-rc.1` 起闸门先看它，存在就**单独裁决**，
-  所以它必须存在、是纯下限、且与 peer 下限**逐字一致**（当前都是 `>=0.2.2-rc.1`）。
+  所以它必须存在、是纯下限、且与 peer 下限**逐字一致**（当前都是 `>=0.2.2-rc.5`）。
 - **`dsh.plugin.json` 是 0.1.x 的遗留元数据**：0.2.x 全系（实测两个安装树：CLI `0.2.1-rc.1` 与桌面版
   `0.2.0-rc.2`）**没有任何读取方**——grep 文件名零命中；真正把插件挂上的是 `package.json` 的
   `dsh.bundle.patch`。它仍随包发布给旧 harness，所以里面的 `engines.dsh` 也要与下限一致（守卫校验），
@@ -148,7 +149,8 @@ peer 的原因。
 # 1. 拉最新 DSH 发布包。devDependencies 写的是 >= 下限，但注意下面两个坑。
 pnpm update '@deepseek-ai/dsh-agent' '@deepseek-ai/dsh-agent-preset-registry' \
   '@deepseek-ai/dsh-brand' '@deepseek-ai/dsh-home-paths' '@deepseek-ai/dsh-llm' \
-  '@deepseek-ai/dsh-scope' '@deepseek-ai/dsh-session' '@deepseek-ai/dsh-session-persistence' \
+  '@deepseek-ai/dsh-scope' '@deepseek-ai/dsh-session' '@deepseek-ai/dsh-session-data' \
+  '@deepseek-ai/dsh-session-store' '@deepseek-ai/dsh-session-persistence' \
   '@deepseek-ai/dsh-tools' '@deepseek-ai/dsh-util-values' '@deepseek-ai/dsh-workspace' \
   '@deepseek-ai/dsh-session-format-catalog'
 
@@ -157,17 +159,17 @@ pnpm typecheck      # src/ 对锁文件里的新 DSH 类型
 pnpm check:compat   # 已安装 harness 的 .d.ts + 产物内联版本来源校验
 pnpm test           # wait/卡住、archived handler、V3→V4 迁移、peer 下限守卫
 pnpm build          # 产物 lib/index.js 内联新 DSH（发版前另用干净目录复现一次，见坑 3）
-pnpm smoke          # 产物真的能挂载并注册 15 个工具
+pnpm smoke          # Host 产物挂载并注册 17 个工具（含 rename）
 ```
 
 **坑 1：新 tuple 的 rc 不会被 `>=` 下限解析到。** semver 规定预发布版本只在「comparator 的
 `major.minor.patch` 完全相同」时参与匹配，所以 `>=0.2.0-rc.1` 能拿到 `0.2.0-rc.2`，却**拿不到**
 `0.2.1-rc.1`（实测 `pnpm update` 报 `Already up to date`，`pnpm list` 仍是 `0.2.0-rc.2`）。
-每遇到一个新 tuple，就要把那 12 个 dev 范围抬到 `>=<新 tuple>-rc.x` 再 `pnpm install`——
+每遇到一个新 tuple，就要把那 14 个 dev 范围抬到 `>=<新 tuple>-rc.x` 再 `pnpm install`——
 **这只动 devDependencies（构建目标），不动 peer / `engines.dsh`（运行时承诺）**，两者本来就允许不同
 （守卫只要求 dev ≥ peer 下限）。
 
-**坑 2：`pnpm update` 会把 dev 的 `>=` 下限改写成精确钉版。** 实测它把 12 个
+**坑 2：`pnpm update` 会把 dev 的 `>=` 下限改写成精确钉版。** 实测它把 14 个
 `">=0.2.0-rc.1"` 直接写成 `"0.2.0-rc.2"`，`pnpm test` 的守卫随即报
 `must be a floor-only range`。所以每次 `pnpm update` 之后**必须 `git diff package.json` 复核**，
 把 dev 范围改回 `>=` 形式（本仓库 0.7.0 已踩过一次）。
@@ -237,7 +239,7 @@ v0.8.0 第一次推 tag 就栽在这里：CI 与 Publish 两个 workflow 的 "In
 1. **先做运行时特性探测**（本例按形参个数：`install.length >= 2` 走老签名，否则走新签名；安装器缺失或抛错
    就退回落 `agent/request` 兜底钩子）。能同时支持新旧宿主，就**不抬下限**——下限覆盖越宽越好。
 2. 探测做不到（老 API 不可调用、协议/事件形状变了）才抬下限，并按 §1「破坏性变更时」把 8 个 peer、
-   `engines.dsh`（两份 manifest）、12 个 dev 范围一起抬，同时在 CHANGELOG 写明放弃哪些旧版本。
+   `engines.dsh`（两份 manifest）、14 个 dev 范围一起抬，同时在 CHANGELOG 写明放弃哪些旧版本。
 3. **无论哪种，都要给探测本身补回归**（`scripts/test-tools-create.mjs` 的 5 例）：两种 arity 各测一次、
    安装器抛错/缺失的回落路径各测一次，再加一条"已安装包的 arity 必须是 1 或 2"——上游再改签名时这条先红。
 
@@ -245,6 +247,33 @@ v0.8.0 第一次推 tag 就栽在这里：CI 与 Publish 两个 workflow 的 "In
 （桥只走 `agents.create()` / `agent.followup()`，从不直接 `session.append`，所以不受影响）；新 cordis 的配置
 校验改走 standard-schema（`runtime.Config["~standard"].validate`），本插件的 `Config` 带 `~standard`，校验后
 volatile 字段仍是稳定引用——换 cordis/schemastery 版本后，`pnpm smoke` 与这段探测就是用来证明这点的。
+
+### 0.2.3-alpha.4：`dsh-session` 拆包、`origin` 扩成 `'side'`、`ctx.emit` 聚合错误（实例）
+
+这一版日志点名的改动里，有三处直接落到本插件上；处理原则仍是「能兼容就不抬下限」（本次**没有抬**）：
+
+1. **`dsh-session` 拆成库 + `dsh-session-store`（提供 `ctx.sessions`）/ `dsh-session-data`（数据层），
+   并移除 `Session.create` / `SessionStore.create` / `SessionStore.fork`。** 本插件 `src/` 只从
+   `dsh-session` 取**类型**，运行时走 `sessionController.create()` / `agent.followup()`，所以源码零改动；唯一踩到的
+   是 `scripts/test-v4.mjs`。新写法：`checkSessionLog(id, header, events, 0, 'detached')` →
+   `new ArraySessionData(log)` → `Session.fromData(data, { mode: 'restore' })`；恢复语义仍补
+   `session/end-seed` 标记，所以 `maxSeq` 6→7 的断言不变。`dsh-session-store` / `-data` 只进
+   `devDependencies`（仅测试），**不要**加进 peer。
+2. **`SessionOrigin` 从 `'subagent'` 扩成 `'subagent' | 'side'`。** 任何钉死 `'subagent'` 的字段都会在
+   `pnpm typecheck` / `pnpm check:compat` 里直接 TS2345。本仓库的契约是
+   `'subagent' | 'side' | (string & {})`（`BridgeSessionOrigin`，`src/core.ts`）：已知值有补全、未知的未来
+   值原样透传（live + 持久化两条路径）。**自动归档把 `'side'` 与 `'subagent'` 一并跳过**——侧边会话不是
+   主会话，不能替用户藏掉；跳过原因的键就是 origin 本身（`skipped.subagent` / `skipped.side`）。回归在
+   `scripts/test-tools-find.mjs`、`scripts/test-auto-archive.mjs`。
+3. **`ctx.emit()` 改为跑完全部监听器再抛 `AggregateError`。** 宿主的 `session/created` /
+   `session/disposed` 都走 emit，所以 create/archive 失败可能只报
+   `one or more listeners of event "..." failed`。用户可见文案统一走 `src/errors.ts` 的
+   `describeError()`（展开 `.errors`、去重、`; ` 连接；非聚合错误文案不变）。**新增错误文案出口时不要再
+  手写 `error instanceof Error ? error.message : String(error)`。** 回归在 `scripts/test-bridge-core.mjs`。
+
+工具定义新增的可选 `environment` 声明无需调整。团队版只交付 Host，原版客户端槽位不适用。构建基线对齐上游 SDK 的
+`@deepseek-ai/cordis@4.2.0-alpha.3` / `@deepseek-ai/schemastery@3.20.0-alpha.3`，`check:compat` 的
+provenance 两条都 match（cordis 的 drift 提示消失）。
 
 ### 验证运行中的 harness（两处安装，都要验）
 
@@ -326,7 +355,7 @@ dependencies:
   可挂载——改动工具注册/渲染时，`src/` 与产物级断言都要覆盖。
 - **锁文件 = 已验证版本**：CI / 发布都用 `pnpm install --frozen-lockfile`；`pnpm-workspace.yaml` 的
   `minimumReleaseAgeExclude` 只列包名**不列版本**（DSH 发布当天即可安装；cordis / schemastery 例外）。
-- **运行时下限只由"我们跑不了更老的版本"决定**，当前是 `>=0.2.2-rc.1`（peer 与 `package.json` 的
+- **运行时下限只由"我们跑不了更老的版本"决定**，当前是 `>=0.2.2-rc.5`（peer 与 `package.json` 的
   `engines.dsh` 必须一致）。上游发新版不构成抬下限的理由；真的遇到破坏性变更、必须改代码才能发布时，
   按 §1「破坏性变更时」把下限一起抬上去。**devDependencies 是构建目标，不是运行时承诺**：它随
   运行中的 harness 走（可以是 `>=0.2.1-rc.1` 这种更新的 tuple），只要求不低于 peer 下限。

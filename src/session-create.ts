@@ -27,7 +27,7 @@ import {
 } from './core.ts'
 import type { BridgeRegistry } from './registry.ts'
 
-/** 创建会话时的调用方：模型路由从原生会话选择继承（含待生效选择），预设从它的 ctx 组合。 */
+/** Caller identity and cwd only. The native controller owns model selection. */
 export interface BridgeSessionCaller {
   ctx: Context
   session: {
