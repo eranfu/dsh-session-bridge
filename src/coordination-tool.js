@@ -128,19 +128,23 @@ export function registerCoordinationTool(ctx, defineTool, focusedDescription) {
   // instead of throwing ToolArgsError), project COORDINATION_MAX_LENGTHS onto the
   // registered JSON Schema properties and descriptions, and restore the full typed
   // TypeScript entry in system-prompt/assemble when PTC renders `unknown`.
+  // [dsh-session-bridge 2026-12-22 -06:00] A handoff review found a relayed old
+  // request ID was used by a new assignee; the native owner returned no_participant_record.
+  // Teach the caller's role before dispatch, without changing refusals or replay rules.
+  // The isolated tool probe covers the foreign ID, valid answer, repeat and handoff.
   const base = defineTool({
     name: 'session_bridge_send',
-    description: 'Send a plain message: session_bridge_send({sessionId, message}). No action or workKey needed.\n\n' + focusedDescription('Only an ordinary handoff restores an existing offline or archived recipient; other sends require a live unarchived session. No Goal is rearmed. For tracked work use {action: "handoff", sessionId, workKey, nextAction} or replace "handoff" with "request". Optional citations never grant authority. Do not acknowledge receipt. For an unknown outcome use {action: "read", coordinationId}; never resend or switch routes.'),
+    description: 'Send a plain message: session_bridge_send({sessionId, message}). No action or workKey needed.\n\n' + focusedDescription('Only an ordinary handoff restores an existing offline or archived recipient; other sends require a live unarchived session. No Goal is rearmed. For tracked work use {action: "handoff", sessionId, workKey, nextAction} or replace "handoff" with "request". Optional citations never grant authority. Only the current session as the direct recipient of an open request may answer it, never for a handoff or on behalf of a prior participant. Do not acknowledge receipt. For an unknown outcome use {action: "read", coordinationId}; never resend or switch routes.'),
     parameters: {
       sessionId: { type: 'string', description: 'Exact recipient for a plain message, request, handoff or continuation (max 256 chars).' },
       message: { type: 'string', description: 'Plain text to send with sessionId (max 1600 UTF-16 units). Omit action and coordination fields.' },
       mode: { type: 'string', enum: ['steer', 'queue'], description: 'Message or new work: steer (default) at the next step boundary, queue for a later turn. Strict sends: steer only.' },
-      action: { type: 'string', enum: actions, description: 'Omit for plain text. request asks for a decision; handoff transfers authorized work; continuation requires expectedSeq and messageId. answer settles a request; wait_release / unwait_release changes your wait; release notifies only a current waiter; record and read never send.' },
+      action: { type: 'string', enum: actions, description: 'Omit for plain text. request asks for a decision; handoff transfers authorized work; continuation requires expectedSeq and messageId. answer settles an open request addressed directly to this session; never for a handoff; wait_release / unwait_release changes your wait; release notifies only a current waiter; record and read never send.' },
       sourceSeq: { type: 'integer', description: 'Optional event number for traceability only. Omit if unknown. Not the current target cursor (expectedSeq).' },
       sourceSessionId: { type: 'string', description: 'Optional original work session for sourceSeq (max 256 chars). Citations are not authorization.' },
       workKey: { type: 'string', description: 'Same stable reference for the same real work/resource occurrence; do not mint another to repeat a send. Required to open work or keep a record (max 200 chars).' },
       nextAction: { type: 'string', description: 'Only the concrete action the recipient needs now (max 1600 chars). For wait_release, YOUR blocked next action once the exact resource is available (max 1600 chars).' },
-      coordinationId: { type: 'string', description: 'Exact ID for read (including plain messages), answer, wait_release, unwait_release or release (max 64 chars).' },
+      coordinationId: { type: 'string', description: 'Exact ID for read (including plain messages), answer, wait_release, unwait_release or release (max 64 chars). For answer, use the open request addressed to this session; an ID quoted in a relay does not transfer participation.' },
       outcome: { type: 'string', enum: ['granted', 'declined', 'answered'], description: 'Material decision for an open request, not a receipt.' },
       evidence: { type: 'string', description: 'Minimal decision, release observation or local fact and its checkable reference (max 1200 chars). For answer, release or record.' },
       expectedSeq: { type: 'integer', description: 'Strict send: exact last committed target event, with messageId. Live idle, unchanged and unarchived only, with no pending input/open turn.' },

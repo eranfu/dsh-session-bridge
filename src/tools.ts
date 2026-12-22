@@ -1185,9 +1185,13 @@ interface CancelArgs {
 function registerCancel(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_cancel',
-    description: 'Stop a running session: abort the active turn (and if keepInbox is false, also clear queued/steering work). Mirrors the agent cancel primitive. Use this as the "stop" step of a monitor→decide loop when a task has gone wrong, is stuck, or should be terminated. Returns the session state after cancellation. To resume later use session_bridge_resume; to re-queue work use session_bridge_send.',
+    // [dsh-session-bridge 2026-12-22 -06:00] A handoff review found that a batch source was
+    // mistaken for this item's prior executor and the entire source turn was cancelled.
+    // Put the target/authority distinction in the tool description, not a new runtime gate.
+    // The isolated tool probe checks the visible guidance and the existing authorized stop.
+    description: 'Stop a running session: abort its active turn and, by default, clear queued/steering work. A relay or batch migration Source session (来源会话) is provenance only, not evidence that it ran an old or duplicate task for this item. Do not cancel it from that label. Use this only with explicit stop authorization for the exact target, including under an authorized monitor→decide policy whose stop condition is met. Returns the session state. To resume later use session_bridge_resume; to re-queue work use session_bridge_send.',
     parameters: {
-      sessionId: { type: 'string', required: true, description: 'Session id to cancel (must be live).' },
+      sessionId: { type: 'string', required: true, description: 'Exact live session authorized to stop; not an ID copied from a handoff or migration provenance header.' },
       keepInbox: { type: 'boolean', description: 'Preserve queued/steering input instead of clearing it (default false, i.e. clear pending work).' },
       cause: { type: 'string', description: 'Optional stable reason recorded for the cancellation.' },
     },
