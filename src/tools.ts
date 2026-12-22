@@ -563,7 +563,7 @@ interface FindArgs {
 function registerFind(env: BridgeEnv): void {
   env.ctx.tools.register(defineTool({
     name: 'session_bridge_find',
-    description: 'Find sessions by name (title), session id, workspace, or directory — across ALL workspaces. By default the directory EXCLUDES sessions in the workspace registry global archive set (archived = hidden-only; their objects, logs and workspace positions are preserved); pass includeArchived:true to include them, each marked archived:true. Live agents are always current; persisted (offline) sessions come from the durable session store. A plain query matches session id / title / cwd as a case-insensitive substring. Offline titles are resolved lazily from the session log (bounded); bridge-registered titles (from session_bridge_create title) are matched as aliases and used as a fallback. Returns metadata + live/running/archived state; total/truncated count the current visibility view. Ready to pass to create/send/resume/wait/read.',
+    description: 'Find sessions by name (title), session id, workspace, or directory — across ALL workspaces. By default the directory EXCLUDES sessions in the workspace registry global archive set (archived = hidden-only; their objects, logs and workspace positions are preserved); pass includeArchived:true to include them, each marked archived:true. Live agents are always current; persisted (offline) sessions come from the durable session store. A plain query matches session id / title / cwd as a case-insensitive substring. Offline titles are resolved lazily from the session log (bounded); bridge-registered titles (from session_bridge_create title) are matched as aliases and used as a fallback. Without a visible directory and with archives, partial:true covers live and registered workspace sessions plus an exact ID lookup, not all ungrouped offline sessions. Returns metadata + live/running/archived state; total/truncated count the current visibility view. Ready to pass to create/send/resume/wait/read.',
     parameters: {
       query: { type: 'string', description: 'Substring matched against session id, title, and cwd (case-insensitive).' },
       sessionId: { type: 'string', description: 'Only sessions whose id contains this substring.' },
@@ -579,7 +579,8 @@ function registerFind(env: BridgeEnv): void {
       render: (_args, value) => {
         const v = value as Record<string, unknown>
         const items = (v.items as Array<Record<string, unknown>> | null) ?? []
-        if (items.length === 0) return [{ type: 'text' as const, text: '(no sessions found)' }]
+        const note = v.partial ? 'Partial directory: live and registered workspaces; use an exact sessionId for ungrouped offline sessions.\n' : ''
+        if (items.length === 0) return [{ type: 'text' as const, text: note + '(no sessions found)' }]
         const lines = items.map((item) => {
           const id = String(item.sessionId)
           const title = typeof item.title === 'string' ? item.title : '(untitled)'
@@ -587,7 +588,7 @@ function registerFind(env: BridgeEnv): void {
           const cwd = typeof item.cwd === 'string' ? item.cwd : ''
           return state + ' ' + id + ' (' + title + ')' + (cwd === '' ? '' : ' @ ' + cwd)
         })
-        return [{ type: 'text' as const, text: lines.join('\n') }]
+        return [{ type: 'text' as const, text: note + lines.join('\n') }]
       },
     },
     async execute(args: FindArgs, exec) {
@@ -607,6 +608,9 @@ function registerFind(env: BridgeEnv): void {
         }, limit, exec.signal, persistenceOwner.captureOrdinaryDirectory()))
       }
       const archive = env.ctx.workspaceRegistry.archivedSessionIds
+      if (!includeArchived && Array.isArray(archive) && archive.length) {
+        return asJson(await findWorkspace(env, args, { live: () => liveAgents(env), events: sessionEvents, title: titleOf }, limit, exec.signal))
+      }
       const confirm = () => {
         exec.signal?.throwIfAborted()
         if (!Array.isArray(archive) || (!includeArchived && (archive.length || env.ctx.workspaceRegistry.archivedSessionIds !== archive

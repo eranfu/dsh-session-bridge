@@ -4,27 +4,44 @@
 // A scoped query is not a complete profile census; no global fallback on failure.
 export async function findWorkspace(env, args, ops, limit, signal) {
   const ctx = env.ctx, registry = ctx.workspaceRegistry, store = ctx.sessionPersistence;
-  const id = args.workspaceId.trim(), fail = () => { throw Error('Workspace session visibility unavailable or changed'); };
+  const id = args.workspaceId?.trim(), fail = () => { throw Error('Workspace session visibility unavailable or changed'); };
   const archive = registry.archivedSessionIds;
   if (!Array.isArray(archive) || archive.some(k => typeof k !== 'string' || !k)) fail();
-  const hidden = new Set(archive), ws = registry.get(id);
-  if (!ws) return {items: [], total: 0, truncated: false};
-  const path = ws.path, members = [...ws.sessionIds], memberSet = new Set(members);
-  const liveList = () => ops.live().filter(a => memberSet.has(a.id) || a.session.header.cwd === path);
+  // [dsh-session-bridge 2026-12-22 -06:00] Stock rc.5 lacks the optional
+  // directory provider. With any archive, team.1 refused even a live ID.
+  // Use native workspace membership and attached agents as bounded sources,
+  // not persistence.list(). Unregistered cold ids require an exact lookup;
+  // the mixed live/cold and archive-race fixtures verify this partial view.
+  const hidden = new Set(archive);
+  const groups = () => id ? [registry.get(id)].filter(Boolean) : registry.list();
+  const snapshot = groups().map(w => ({ id: w.id, path: w.path, members: [...w.sessionIds] }));
+  if (id && !snapshot.length) return {items: [], total: 0, truncated: false};
+  const membershipById = new Map();
+  for (const group of snapshot) for (const key of group.members) {
+    if (!hidden.has(key)) membershipById.set(key, group.id);
+  }
+  const members = new Set(membershipById.keys());
+  const exact = !id && typeof args.sessionId === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(args.sessionId) ? args.sessionId : undefined;
+  if (exact && !hidden.has(exact)) members.add(exact);
+  const liveList = () => ops.live().filter(a => !id || members.has(a.id) || a.session.header.cwd === snapshot[0].path);
   const live = liveList(), agents = new Map(live.map(a => [a.id, a]));
   const same = (a,b) => a.length === b.length && a.every((x,i) => x === b[i]);
   function guard() {
     signal?.throwIfAborted();
-    if (ctx.sessionPersistence.identity !== store.identity || registry.archivedSessionIds !== archive) fail();
+    if (ctx.sessionPersistence.identity !== store.identity || registry.archivedSessionIds !== archive
+        || (!id && store.captureOrdinaryDirectory !== undefined)) fail();
   }
   function membership() {
-    guard(); const current = registry.get(id);
-    if (!current || current.path !== path || !same(members,current.sessionIds) || !same(live,liveList())) fail();
+    guard(); const current = groups();
+    if (current.length !== snapshot.length || !same(live,liveList()) || snapshot.some((g,i) =>
+      current[i].id !== g.id || current[i].path !== g.path || !same(g.members,current[i].sessionIds))) fail();
   }
   const headers = new Map(), proofs = new Map(), snaps = new Map();
   const sameHead = (h,k) => h && k && h.id===k.id && h.cwd===k.cwd && h.createdAt===k.createdAt && h.parentSession===k.parentSession;
   async function checkRevision(k) {
-    guard(); const s = snaps.get(k), next = await store.stat(k, {signal}); guard();
+    guard(); const s = snaps.get(k);
+    if (!id && s?.session) { if (ctx.sessions.get(k) !== s.session) fail(); return; }
+    const next = await store.stat(k, {signal}); guard();
     if (!s || ctx.sessions.get(k)!==s.session || s.disk?.revision!==next?.revision || (s.disk && !sameHead(s.disk.header,next?.header))) fail();
   }
   async function allowed(key) {
@@ -33,7 +50,8 @@ export async function findWorkspace(env, args, ops, limit, signal) {
       guard(); if (typeof k!=='string' || !k || chain.has(k)) fail();
       if (hidden.has(k)) { ok=false; break; }
       if (proofs.has(k)) { ok=proofs.get(k); break; }
-      chain.add(k); const session = ctx.sessions.get(k), disk = await store.stat(k,{signal}); guard();
+      chain.add(k); const session = ctx.sessions.get(k), disk = !id && session ? undefined : await store.stat(k,{signal}); guard();
+      if (!session && !disk && k === exact && k === key && !membershipById.has(k) && !agents.has(k)) return false;
       if (ctx.sessions.get(k)!==session || (disk && session && !sameHead(disk.header,session.header))) fail();
       const h = session?.header ?? disk?.header; if (!h || h.id!==k) fail();
       snaps.set(k,{session,disk}); headers.set(k,h); k=h.parentSession;
@@ -61,11 +79,12 @@ export async function findWorkspace(env, args, ops, limit, signal) {
     }
     const titles=lower((title??'')+' '+(alias??'')); if(titleFilter&&!titles.includes(titleFilter)) continue;
     if(query&&!lower([k,title,h.cwd,alias].map(v=>v??'').join(' ')).includes(query)) continue;
-    const row={sessionId:k,workspaceId:id,live:!!a,archived:false,createdAt:h.createdAt};
+    const workspaceId = id || membershipById.get(k) || snapshot.find(g => g.path === h.cwd)?.id;
+    const row={sessionId:k,...(workspaceId ? {workspaceId} : {}),live:!!a,archived:false,createdAt:h.createdAt};
     for(const [name,value] of Object.entries({title,cwd:h.cwd,parentSession:h.parentSession,origin:h.origin,agentPreset:h.agentPreset,running:a?a.status==='running':undefined})) if(value!==undefined) row[name]=value;
     rows.push(row);
   }
   for(const k of snaps.keys()) await checkRevision(k); membership();
   rows.sort((a,b)=>Number(b.live)-Number(a.live)||b.createdAt-a.createdAt||(a.live?0:a.sessionId<b.sessionId?-1:a.sessionId>b.sessionId?1:0));
-  return {items:rows.slice(0,limit),total:rows.length,truncated:rows.length>limit};
+  return {items:rows.slice(0,limit),total:rows.length,truncated:rows.length>limit,...(!id && {partial:true})};
 }
