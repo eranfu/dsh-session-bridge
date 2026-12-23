@@ -68,7 +68,30 @@ export async function findWorkspace(env, args, ops, limit, signal) {
     guard(); const alias=(await env.registry.get(k))?.title; guard();
     let title;
     if(a) title=ops.title(ops.events(a.session));
-    else {const val=ctx.get('sessionProjectionCache')?.cachedSnapshot(h,['title'])?.values?.title; title=typeof val==='string'?val:val?.title;}
+    else {
+      // [dsh-session-bridge 2026-12-23 +08:00] Phenomenon: on DSH 0.3.0-rc.4,
+      // calling session_bridge_find with any cold unarchived session threw
+      // "ctx.get(...)?.cachedSnapshot is not a function" in findWorkspace.
+      // Evidence: rc.4 mounts sessionProjectionCache without cachedSnapshot
+      // (checkpointRowsForHeader only) and serves zero-I/O identity-checked
+      // snapshots via sessionProjections.getProjectionsFromCache, whereas rc.5
+      // exposes sessionProjectionCache.cachedSnapshot. Choice: prefer
+      // cache.cachedSnapshot when callable (rc.5), else fall back to
+      // sessionProjections.getProjectionsFromCache (rc.4) with the same header
+      // and ['title'] selection, preserving bounded disk reads, header/revision
+      // checks, archive isolation, and fail-closed errors without full-profile
+      // scans or starting cold sessions. Pure cross-platform JS (macOS/Windows
+      // x64/arm64); verified on macOS arm64 rc.4 and synthetic rc.4/rc.5/missing-
+      // service fixtures (Windows runtime not directly executed here).
+      const cache = ctx.get('sessionProjectionCache'), projections = ctx.get('sessionProjections');
+      const snap = typeof cache?.cachedSnapshot === 'function'
+        ? cache.cachedSnapshot(h, ['title'])
+        : typeof projections?.getProjectionsFromCache === 'function'
+          ? projections.getProjectionsFromCache(h, ['title'])
+          : undefined;
+      const val = snap?.values?.title;
+      title = typeof val === 'string' ? val : val?.title;
+    }
     title??=alias;
     if((query||titleFilter)&&!a&&title===undefined&&reads<30&&Date.now()-(started??=Date.now())<10000){
       const lineage=[]; for(let j=k;j!==undefined;j=headers.get(j).parentSession) lineage.push(j);
